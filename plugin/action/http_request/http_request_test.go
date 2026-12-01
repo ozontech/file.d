@@ -687,6 +687,46 @@ func TestDo_NoResponseField(t *testing.T) {
 	assert.Equal(t, `{"a":1}`, event.Root.EncodeToString())
 }
 
+func TestDo_ResponseBodyTooLarge(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+
+	server, addr := startTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("too large"))
+	}))
+	defer server.Close()
+	require.NoError(t, waitForServer(addr))
+
+	mu.Lock()
+	requests = 0
+	mu.Unlock()
+
+	p := makeTestPlugin(t, &Config{
+		Address:             addr,
+		Method:              "GET",
+		ContentType:         "application/json",
+		ResponseField:       "response",
+		SuccessCodes:        []int{200},
+		Timeout:             cfg.Duration("5s"),
+		Retention:           cfg.Duration("1ms"),
+		Retry:               3,
+		MaxResponseBodySize: "1 B",
+	})
+
+	event := makeEvent(t, `{"foo":"bar"}`)
+	result := p.Do(event)
+	assert.Equal(t, pipeline.ActionPass, result)
+	assert.Nil(t, event.Root.Dig("response"))
+
+	mu.Lock()
+	assert.Equal(t, 1, requests, "oversized response must not be retried")
+	mu.Unlock()
+}
+
 func TestDo_MultipleSuccessCodes(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -834,11 +874,13 @@ func TestConfigDefaults(t *testing.T) {
 	assert.Equal(t, "POST", c.Method)
 	assert.Equal(t, "5s", string(c.Timeout))
 	assert.Equal(t, "application/json", c.ContentType)
+	assert.Equal(t, "10 MiB", c.MaxResponseBodySize)
 	assert.Equal(t, false, c.ForceHTTP2)
 	assert.Equal(t, 10, c.Retry)
 	assert.Equal(t, "50ms", string(c.Retention))
 	assert.Equal(t, 2, c.RetentionExponentMultiplier)
 	assert.Equal(t, "1m", string(c.MaxElapsedTime))
+	assert.Equal(t, []int{200}, c.SuccessCodes)
 }
 
 func TestConfigParsing(t *testing.T) {

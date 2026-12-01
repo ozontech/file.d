@@ -68,6 +68,15 @@ Field name to store the HTTP response body.
 
 <br>
 
+**`max_response_body_size`** *`string`* *`default=10 MiB`* 
+
+Maximum size of the HTTP response body.
+If the response body is larger, the request fails.
+Format: `<number> <unit>`, for example `10 MiB` or `500 KB`.
+`0 B` disables the limit.
+
+<br>
+
 **`force_http2`** *`bool`* *`default=false`* 
 
 Force HTTP/2 for the request. Only supported for https addresses.

@@ -112,6 +112,15 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
+	// > Maximum size of the HTTP response body.
+	// > If the response body is larger, the request fails.
+	// > Format: `<number> <unit>`, for example `10 MiB` or `500 KB`.
+	// > `0 B` disables the limit.
+	MaxResponseBodySize  string `json:"max_response_body_size" default:"10 MiB" parse:"data_unit"` // *
+	MaxResponseBodySize_ uint
+
+	// > @3@4@5@6
+	// >
 	// > Force HTTP/2 for the request. Only supported for https addresses.
 	// > If the server doesn't support HTTP/2 or the connection can't be
 	// > established, the client falls back to HTTP/1.1.
@@ -456,6 +465,30 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl, prefix string) {
 	p.latencyMetric = ctl.RegisterHistogram(latencyMetricName, "HTTP request latency in seconds", metric.SecondsBucketsDetailed)
 }
 
+var errResponseBodyTooLarge = errors.New("http response body exceeds max_response_body_size")
+
+func (p *Plugin) responseBodyReader(r io.Reader) io.Reader {
+	maxSize := int64(p.config.MaxResponseBodySize_)
+	if maxSize <= 0 {
+		return r
+	}
+	return io.LimitReader(r, maxSize+1)
+}
+
+func (p *Plugin) readResponseBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(p.responseBodyReader(r))
+	if err != nil {
+		return nil, err
+	}
+
+	maxSize := int64(p.config.MaxResponseBodySize_)
+	if maxSize > 0 && int64(len(body)) > maxSize {
+		return body[:maxSize], errResponseBodyTooLarge
+	}
+
+	return body, nil
+}
+
 func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	// Reset backoff strategy for new attempt
 	p.backoffStrategy.Reset()
@@ -543,19 +576,19 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 		}
 		defer resp.Body.Close()
 
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			p.logger.Error("failed to read http response body",
-				zap.String("address", address),
-				zap.String("method", p.config.Method),
-				zap.Error(err),
-			)
-			p.requestsMetric.WithLabelValues("error").Inc()
-			return err
-		}
-
 		statusCode := resp.StatusCode
 		if !slices.Contains(p.config.SuccessCodes, statusCode) {
+			body, readErr := p.readResponseBody(resp.Body)
+			if readErr != nil && !errors.Is(readErr, errResponseBodyTooLarge) {
+				p.logger.Error("failed to read http response body",
+					zap.String("address", address),
+					zap.String("method", p.config.Method),
+					zap.Error(readErr),
+				)
+				p.requestsMetric.WithLabelValues("error").Inc()
+				return readErr
+			}
+
 			p.logger.Error("http request returned non-success status code",
 				zap.String("address", address),
 				zap.String("method", p.config.Method),
@@ -572,9 +605,40 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 			return err
 		}
 
-		// Write the response body to the configured response_field.
 		if p.config.ResponseField != "" {
+			body, err := p.readResponseBody(resp.Body)
+			if err != nil {
+				p.logger.Error("failed to read http response body",
+					zap.String("address", address),
+					zap.String("method", p.config.Method),
+					zap.Error(err),
+				)
+				p.requestsMetric.WithLabelValues("error").Inc()
+				if errors.Is(err, errResponseBodyTooLarge) {
+					return backoff.Permanent(err)
+				}
+				return err
+			}
+
+			// Write the response body to the configured response_field.
 			event.Root.AddFieldNoAlloc(event.Root, p.config.ResponseField).MutateToBytesCopy(event.Root, body)
+		} else {
+			// Drain the body to allow connection reuse without allocating it.
+			maxSize := int64(p.config.MaxResponseBodySize_)
+			n, err := io.Copy(io.Discard, p.responseBodyReader(resp.Body))
+			if err != nil {
+				p.logger.Error("failed to read http response body",
+					zap.String("address", address),
+					zap.String("method", p.config.Method),
+					zap.Error(err),
+				)
+				p.requestsMetric.WithLabelValues("error").Inc()
+				return err
+			}
+			if maxSize > 0 && n > maxSize {
+				p.requestsMetric.WithLabelValues("error").Inc()
+				return backoff.Permanent(fmt.Errorf("%w: got at least %d bytes", errResponseBodyTooLarge, n))
+			}
 		}
 
 		p.requestsMetric.WithLabelValues("success").Inc()
