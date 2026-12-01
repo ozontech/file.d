@@ -4,24 +4,33 @@ Makes HTTP requests with URL templating, query params, and custom headers. Write
 ## Example
 ```yaml
 pipelines:
-  - example:
-      actions:
-        ...
-        - type: http_request
-          address: http://example.com/api/{{ .id | default "unknown" }}
-          method: GET
-          content_type: "application/json"
-          params:
-            id: "field.id"
-            user_id: "user"
-          response_field: "http_response"
-          retry: 3
-          retention: 100ms
-          timeout: 5s
+  example:
+    ...
+    actions:
+    - type: http_request
+      address: 'http://example.com/api/{{ .id | default "unknown" }}'
+      method: GET
+      content_type: "application/json"
+      params:
+        id: "field.id"
+        user_id: "user"
+      response_field: "http_response"
+      retry: 3
+      retention: 100ms
+      timeout: 5s
+    ...
 ```
 
-### example of request to server:
-```GET http://example.com/api/id_value?id=id_value&user_id=user```
+Input event:
+```json
+{"field":{"id":"123"},"user":"alice"}
+```
+
+Resulting request:
+```
+GET http://example.com/api/123?id=123&user_id=alice
+Content-Type: application/json
+```
 
 All params are added to the query string, even if they are also used in the address template.
 In this example `id` is sent both in the path and in the query string.
@@ -33,7 +42,12 @@ In this example `id` is sent both in the path and in the query string.
 Parameters to use in the address template and in the query string.
 Each parameter is available in the `address` template as `{{ .name }}`
 and is also added to the query string, even if it is already used in the template.
+Every parameter referenced in the address template must be defined here.
 Parameter values are URL-escaped before being substituted into the address.
+The `default` template function can be used as a fallback:
+`{{ .id | default "unknown" }}`.
+If a parameter used in the address template is missing in the event and has no `default`,
+the event is skipped (or fails if `fail_on_error` is enabled).
 
 <br>
 
@@ -123,6 +137,7 @@ spent executing requests. Zero disables the limit. Must be non-negative.
 **`success_codes`** *`[]int`* *`default=200`* 
 
 List of HTTP status codes that are considered successful.
+An empty list is treated as `[200]`.
 
 <br>
 
