@@ -15,6 +15,12 @@ List of available datetime format aliases can be found [here](/pipeline/README.m
 
 <br>
 
+**`fallback_source_time_zone`** *`string`* *`default=UTC`* 
+
+Fallback timezone for source formats that doesn't support timezone
+
+<br>
+
 **`target_format`** *`string`* *`default=unixtime`* 
 
 Date format to convert to. Can be specified as a datetime layout in Go [time.Parse](https://pkg.go.dev/time#Parse) format or by alias.
