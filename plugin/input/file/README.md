@@ -126,6 +126,18 @@ If not specified, files are not removed.
 
 <br>
 
+**`move_to_dir`** *`string`* 
+
+Directory to move fully read files. Empty disables moving.
+
+<br>
+
+**`move_filename_pattern`** *`string`* 
+
+Move only files whose base name matches this glob. Empty means move every fully read file.
+
+<br>
+
 **`should_watch_file_changes`** *`bool`* *`default=false`* 
 
 It turns on watching for file modifications. Turning it on cause more CPU work, but it is more probable to catch file truncation

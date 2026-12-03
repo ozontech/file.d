@@ -34,7 +34,7 @@ func TestNextSealUpIdx(t *testing.T) {
 			name:       "no_files",
 			targetFile: targetFile,
 			files:      []string{},
-			want:       0,
+			want:       1,
 		},
 		{
 			name:       "sealed_up_files",
@@ -46,7 +46,7 @@ func TestNextSealUpIdx(t *testing.T) {
 			name:       "negative_indexes",
 			targetFile: targetFile,
 			files:      []string{"filetests/log_-2_06.log", "filetests/log_-3_06.log", "filetests/log_-1_06.log"},
-			want:       0,
+			want:       1,
 		},
 		{
 			name:       "another_extension",
@@ -58,7 +58,7 @@ func TestNextSealUpIdx(t *testing.T) {
 			name:       "another_name",
 			targetFile: "log.log",
 			files:      []string{"another_0_06.log"},
-			want:       0,
+			want:       1,
 		},
 		{
 			name:       "compressed",
@@ -77,6 +77,7 @@ func TestNextSealUpIdx(t *testing.T) {
 			}
 
 			dir, file := filepath.Split(dir + tt.targetFile)
+			createDir(t, dir)
 			p := newTestPlugin(t, &Config{TimeLayout: "01"})
 
 			got := p.nextSealUpIdx(&activeFile{dir: dir, name: strings.TrimSuffix(file, extension), ext: extension})
