@@ -25,6 +25,7 @@ Fallback timezone for source formats that doesn't support timezone
 
 Date format to convert to. Can be specified as a datetime layout in Go [time.Parse](https://pkg.go.dev/time#Parse) format or by alias.
 List of available datetime format aliases can be found [here](/pipeline/README.md#datetime-parse-formats).
+Output will be always in UTC time zone.
 
 <br>
 
