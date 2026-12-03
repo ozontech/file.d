@@ -35,7 +35,10 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
-	// > Fallback timezone for source formats that doesn't support timezone
+	// > Fallback timezone for source formats that doesn't support timezone. Applied only when a parsed format carries no timezone info.
+	// > Example with default `UTC`: input `2022/02/07 13:06:14` → output `2022-02-07T13:06:14Z`.
+	// > Example with `Europe/Berlin`: input `2022/02/07 14:06:14` → output `2022-02-07T13:06:14Z` (same instant).
+	// > Available timezone names are listed in the [IANA time zone database](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones).
 	FallbackSourceTimeZone  string `json:"fallback_source_time_zone" default:"UTC"` // *
 	FallbackSourceTimeZone_ *time.Location
 
