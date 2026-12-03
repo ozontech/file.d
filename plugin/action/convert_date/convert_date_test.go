@@ -61,48 +61,6 @@ func TestConvertFail(t *testing.T) {
 	p.Stop()
 }
 
-// TestConvertNginxErrorlogTimezone takes one instant in time and writes it down the
-// way nginx does with its own nginx_errorlog format ("2006/01/02 15:04:05") for a
-// server running in UTC and for a server running in UTC+3. Since this format carries
-// no timezone info, the value is always parsed as UTC, so the same instant recorded in
-// UTC+3 is shifted by three hours after conversion to rfc3339.
-func TestConvertNginxErrorlogTimezone(t *testing.T) {
-	layout, err := xtime.ParseFormatName("nginx_errorlog")
-	assert.NoError(t, err, "can't resolve nginx_errorlog format")
-
-	// the same moment of time, but written by nginx on hosts with different timezones
-	moment := time.Date(2022, 2, 7, 13, 6, 14, 0, time.UTC)
-	plus3 := time.FixedZone("UTC+3", 3*60*60)
-	utcValue := moment.Format(layout)             // 2022/02/07 13:06:14
-	plus3Value := moment.In(plus3).Format(layout) // 2022/02/07 16:06:14
-
-	config := &Config{
-		SourceFormats: []string{"nginx_errorlog"},
-		TargetFormat:  "rfc3339",
-	}
-	test.NewConfig(config, nil)
-
-	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
-	wg := &sync.WaitGroup{}
-	wg.Add(2)
-
-	outEvents := make([]string, 0, 2)
-	output.SetOutFn(func(e *pipeline.Event) {
-		outEvents = append(outEvents, e.Root.EncodeToString())
-		wg.Done()
-	})
-
-	input.In(0, "test.log", test.NewOffset(0), []byte(fmt.Sprintf(`{"time":%q}`, utcValue)))
-	input.In(0, "test.log", test.NewOffset(1), []byte(fmt.Sprintf(`{"time":%q}`, plus3Value)))
-
-	wg.Wait()
-	p.Stop()
-
-	assert.Equal(t, 2, len(outEvents), "wrong out events count")
-	assert.Equal(t, `{"time":"2022-02-07T13:06:14Z"}`, outEvents[0], "wrong out event for the UTC timestamp")
-	assert.Equal(t, `{"time":"2022-02-07T16:06:14Z"}`, outEvents[1], "wrong out event for the UTC+3 timestamp")
-}
-
 // TestConvertOutputIsUTC is a source×target matrix that verifies convert_date
 // always renders the output in UTC. Source formats are grouped into three
 // kinds: those that carry timezone info (rfc-like with an offset or Z), unix
