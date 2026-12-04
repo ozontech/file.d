@@ -800,6 +800,12 @@ func TestFilterApply(t *testing.T) {
 			want:         ` message `,
 		},
 		{
+			name:         "ok_trim_to_all_include_cutset_not_found",
+			substitution: `${field|trim_to("all","BBB",true)}`,
+			data:         `leadingAAAtrailing`,
+			want:         `leadingAAAtrailing`,
+		},
+		{
 			name:         "ok_trim_to_left_include_cutset",
 			substitution: `${field|trim_to("left","END",true)}`,
 			data:         `leading END message END trailing`,

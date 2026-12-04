@@ -42,14 +42,15 @@ func (f *TrimToFilter) Apply(src []byte, _ []byte) []byte {
 		}
 	case trimModeAll:
 		lIdx, rIdx := trimLeft(), trimRight()
-		if f.includeCutset {
-			// same cutset index OR cutset indexes intersect -> empty
-			if lIdx == rIdx && lIdx != -1 ||
-				lIdx != -1 && rIdx != -1 && (lIdx+len(f.cutset) >= rIdx) {
-				src = src[:0]
-			} else {
-				src = src[len(f.cutset):rIdx]
-			}
+		if !f.includeCutset || (lIdx == -1 && rIdx == -1) {
+			break
+		}
+
+		// same cutset index OR cutset indexes intersect -> empty
+		if lIdx == rIdx || (lIdx+len(f.cutset) >= rIdx) {
+			src = src[:0]
+		} else {
+			src = src[len(f.cutset):rIdx]
 		}
 	}
 	return src

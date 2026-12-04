@@ -49,6 +49,9 @@ func TestTrimTo(t *testing.T) {
 	assert.Equal(t, "", call("pAAAAq", "AA",
 		map[string]core.Value{"include_cutset": core.BoolValue{V: true}},
 	))
+	assert.Equal(t, "pAAq", call("pAAq", "BB",
+		map[string]core.Value{"include_cutset": core.BoolValue{V: true}},
+	))
 }
 
 func TestTrimToLeft(t *testing.T) {

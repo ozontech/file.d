@@ -93,13 +93,12 @@ func trimToBoth(value, cutset string, includeCutset bool) string {
 		value = value[:rIdx+len(cutset)]
 	}
 
-	if !includeCutset {
+	if !includeCutset || (lIdx == -1 && rIdx == -1) {
 		return value
 	}
 
 	// same cutset index OR cutset indexes intersect -> empty
-	if lIdx == rIdx && lIdx != -1 ||
-		lIdx != -1 && rIdx != -1 && (lIdx+len(cutset) >= rIdx) {
+	if lIdx == rIdx || (lIdx+len(cutset) >= rIdx) {
 		return ""
 	}
 
