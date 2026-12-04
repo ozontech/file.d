@@ -33,8 +33,7 @@ func (trimTo) Name() string { return "trim_to" }
 func (trimTo) Params() []Parameter { return trimToParams("both ends") }
 
 func (trimTo) Call(args map[string]core.Value) (core.Value, error) {
-	value, cutset, includeCutset := trimToArgs(args)
-	return core.StringValue{V: trimToRightOf(trimToLeftOf(value, cutset, includeCutset), cutset, includeCutset)}, nil
+	return core.StringValue{V: trimToBoth(trimToArgs(args))}, nil
 }
 
 type trimToLeft struct{}
@@ -80,6 +79,31 @@ func trimToRightOf(value, cutset string, includeCutset bool) string {
 		return value[:idx+len(cutset)]
 	}
 	return value
+}
+
+// trimToBoth drops everything before the first occurrence of cutset and after the last occurrence of cutset
+// the delimiter is part of the result (if `includeCutset` is not specified)
+func trimToBoth(value, cutset string, includeCutset bool) string {
+	var lIdx, rIdx int
+	if lIdx = strings.Index(value, cutset); lIdx != -1 {
+		value = value[lIdx:]
+		lIdx = 0
+	}
+	if rIdx = strings.LastIndex(value, cutset); rIdx != -1 {
+		value = value[:rIdx+len(cutset)]
+	}
+
+	if !includeCutset {
+		return value
+	}
+
+	// same cutset index OR cutset indexes intersect -> empty
+	if lIdx == rIdx && lIdx != -1 ||
+		lIdx != -1 && rIdx != -1 && (lIdx+len(cutset) >= rIdx) {
+		return ""
+	}
+
+	return value[len(cutset):rIdx]
 }
 
 func trimToParams(side string) []Parameter {

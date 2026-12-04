@@ -66,9 +66,9 @@ func parseFilter(data string, logger *zap.Logger) (FieldFilter, int, error) {
 	case strings.HasPrefix(data, cutFilterPrefix):
 		return parseCutFilter(data, offset)
 	case strings.HasPrefix(data, replaceFilterPrefix):
-		return parseReplaceFilter(data, offset)
+		return parseReplaceFilter(data, offset, false)
 	case strings.HasPrefix(data, replaceAllFilterPrefix):
-		return parseReplaceAllFilter(data, offset)
+		return parseReplaceFilter(data, offset, true)
 	}
 	return nil, -1, errInvalidFilter
 }

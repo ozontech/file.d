@@ -19,60 +19,93 @@ func (f *ReplaceFilter) Apply(src []byte, _ []byte) []byte {
 func (f *ReplaceFilter) setBuffer(buf []byte) {}
 
 func (f *ReplaceFilter) compareArgs(args []any) error {
-	wantArgsCnt := 3
-	if len(args) != wantArgsCnt {
-		return fmt.Errorf("wrong replace filter amount of args, want=%d got=%d", wantArgsCnt, len(args))
-	}
-
-	wantOld := args[0].(string)
-	gotOld := string(f.old)
-	if wantOld != gotOld {
-		return fmt.Errorf("wrong replace filter old, want=%v got=%v", wantOld, gotOld)
-	}
-	wantNew := args[1].(string)
-	gotNew := string(f.new)
-	if wantNew != gotNew {
-		return fmt.Errorf("wrong replace filter new, want=%v got=%v", wantNew, gotNew)
-	}
-	wantCount := args[2].(int)
-	gotCount := f.count
-	if wantCount != gotCount {
-		return fmt.Errorf("wrong replace filter count, want=%v got=%v", wantCount, gotCount)
-	}
-	return nil
+	return compareReplaceArgs(f, args, false)
 }
 
-func parseReplaceFilter(data string, offset int) (FieldFilter, int, error) {
+func parseReplaceFilter(data string, offset int, isAll bool) (FieldFilter, int, error) {
 	expArgsCnt := 3
-	filterEndPos := -1
-	args, argsEndPos, err := parseFilterArgs(data[len(replaceFilterPrefix):])
-	if err != nil {
-		return nil, filterEndPos, fmt.Errorf("failed to parse filter args: %w", err)
+	prefix := replaceFilterPrefix
+	if isAll {
+		expArgsCnt = 2
+		prefix = replaceAllFilterPrefix
 	}
-	filterEndPos = argsEndPos + len(replaceFilterPrefix) + offset
+	filterName := prefix[:len(prefix)-1]
+
+	filterEndPos := -1
+	args, argsEndPos, err := parseFilterArgs(data[len(prefix):])
+	if err != nil {
+		return nil, filterEndPos, fmt.Errorf("failed to parse %q filter args: %w", filterName, err)
+	}
+	filterEndPos = argsEndPos + len(prefix) + offset
 	if len(args) != expArgsCnt {
-		return nil, filterEndPos, fmt.Errorf("invalid args for replace filter, exptected %d, got %d", expArgsCnt, len(args))
+		return nil, filterEndPos, fmt.Errorf("invalid args for %q filter, exptected %d, got %d", filterName, expArgsCnt, len(args))
 	}
 	var (
 		o, n  string
 		count int
 	)
 	if err := json.Unmarshal([]byte(args[0]), &o); err != nil {
-		return nil, filterEndPos, fmt.Errorf("failed to parse replace filter 'old': %w", err)
+		return nil, filterEndPos, fmt.Errorf("failed to parse %q filter 'old': %w", filterName, err)
 	}
 	if o == "" {
-		return nil, filterEndPos, fmt.Errorf("replace filter 'old' must not be empty")
+		return nil, filterEndPos, fmt.Errorf("%q filter 'old' must not be empty", filterName)
 	}
 	if err := json.Unmarshal([]byte(args[1]), &n); err != nil {
-		return nil, filterEndPos, fmt.Errorf("failed to parse replace filter 'new': %w", err)
+		return nil, filterEndPos, fmt.Errorf("failed to parse %q filter 'new': %w", filterName, err)
+	}
+	if isAll {
+		return &ReplaceAllFilter{
+			f: newReplaceFiler([]byte(o), []byte(n), -1),
+		}, filterEndPos, nil
 	}
 	if err := json.Unmarshal([]byte(args[2]), &count); err != nil {
-		return nil, filterEndPos, fmt.Errorf("failed to parse replace filter 'count': %w", err)
+		return nil, filterEndPos, fmt.Errorf("failed to parse %q filter 'count': %w", filterName, err)
 	}
-	filter := &ReplaceFilter{
-		old:   []byte(o),
-		new:   []byte(n),
+
+	return newReplaceFiler([]byte(o), []byte(n), count), filterEndPos, nil
+}
+
+func newReplaceFiler(o, n []byte, count int) *ReplaceFilter {
+	return &ReplaceFilter{
+		old:   o,
+		new:   n,
 		count: count,
 	}
-	return filter, filterEndPos, nil
+}
+
+func compareReplaceArgs(f *ReplaceFilter, args []any, isAll bool) error {
+	err := func(msg string) error {
+		f := "replace"
+		if isAll {
+			f = "replace_all"
+		}
+		return fmt.Errorf("wrong %q filter %s", f, msg)
+	}
+
+	wantArgsCnt := 3
+	if isAll {
+		wantArgsCnt = 2
+	}
+	if len(args) != wantArgsCnt {
+		return err(fmt.Sprintf("amount of args, want=%d got=%d", wantArgsCnt, len(args)))
+	}
+
+	wantOld := args[0].(string)
+	gotOld := string(f.old)
+	if wantOld != gotOld {
+		return err(fmt.Sprintf(`"old", want=%v got=%v`, wantOld, gotOld))
+	}
+	wantNew := args[1].(string)
+	gotNew := string(f.new)
+	if wantNew != gotNew {
+		return err(fmt.Sprintf(`"new", want=%v got=%v`, wantNew, gotNew))
+	}
+	if !isAll {
+		wantCount := args[2].(int)
+		gotCount := f.count
+		if wantCount != gotCount {
+			return err(fmt.Sprintf(`"count", want=%v got=%v`, wantCount, gotCount))
+		}
+	}
+	return nil
 }

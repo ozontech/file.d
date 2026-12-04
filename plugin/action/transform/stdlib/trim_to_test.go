@@ -37,6 +37,18 @@ func TestTrimTo(t *testing.T) {
 	assert.Equal(t, "a|b", call("noise |a|b| noise", "|",
 		map[string]core.Value{"include_cutset": core.BoolValue{V: true}},
 	))
+	assert.Equal(t, "", call("pAAAq", "AAA",
+		map[string]core.Value{"include_cutset": core.BoolValue{V: true}},
+	))
+	assert.Equal(t, "", call("a|b", "|",
+		map[string]core.Value{"include_cutset": core.BoolValue{V: true}},
+	))
+	assert.Equal(t, "", call("pAAAq", "AA",
+		map[string]core.Value{"include_cutset": core.BoolValue{V: true}},
+	))
+	assert.Equal(t, "", call("pAAAAq", "AA",
+		map[string]core.Value{"include_cutset": core.BoolValue{V: true}},
+	))
 }
 
 func TestTrimToLeft(t *testing.T) {

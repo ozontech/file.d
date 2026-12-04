@@ -812,6 +812,36 @@ func TestFilterApply(t *testing.T) {
 			want:         `leading END message `,
 		},
 		{
+			name:         "ok_trim_to_all_include_cutset_same_cutset_1",
+			substitution: `${field|trim_to("all","|",true)}`,
+			data:         `leading|a|b|trailing`,
+			want:         `a|b`,
+		},
+		{
+			name:         "ok_trim_to_all_include_cutset_same_cutset_2",
+			substitution: `${field|trim_to("all","|",true)}`,
+			data:         `leading|trailing`,
+			want:         ``,
+		},
+		{
+			name:         "ok_trim_to_all_include_cutset_same_cutset_multibyte",
+			substitution: `${field|trim_to("all","AAA",true)}`,
+			data:         `leadingAAAtrailing`,
+			want:         ``,
+		},
+		{
+			name:         "ok_trim_to_all_include_cutset_intersect_cutset_1",
+			substitution: `${field|trim_to("all","AA",true)}`,
+			data:         `leadingAAAtrailing`,
+			want:         ``,
+		},
+		{
+			name:         "ok_trim_to_all_include_cutset_intersect_cutset_2",
+			substitution: `${field|trim_to("all","AA",true)}`,
+			data:         `leadingAAAAtrailing`,
+			want:         ``,
+		},
+		{
 			name:         "ok_single_cut_filter_cut_first",
 			substitution: `${field|cut("first",10)}`,
 			data:         `some looooooooong data`,

@@ -27,7 +27,7 @@ func (replace) Params() []Parameter {
 		},
 		{
 			Name:          "old",
-			Description:   "The substring that needs to be replaced",
+			Description:   "The substring that needs to be replaced; must be non-empty",
 			AcceptedKinds: []core.ValueKind{core.KindString},
 		},
 		{
@@ -47,6 +47,9 @@ func (replace) Params() []Parameter {
 func (replace) Call(args map[string]core.Value) (core.Value, error) {
 	value := args["value"].(core.StringValue).V
 	o := args["old"].(core.StringValue).V
+	if o == "" {
+		return core.StringValue{V: value}, nil
+	}
 	n := args["new"].(core.StringValue).V
 	count := int(args["count"].(core.IntegerValue).V)
 

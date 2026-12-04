@@ -13,20 +13,42 @@ type TrimToFilter struct {
 }
 
 func (f *TrimToFilter) Apply(src []byte, _ []byte) []byte {
-	if f.mode == trimModeAll || f.mode == trimModeLeft {
-		if idx := bytes.Index(src, f.cutset); idx != -1 {
-			if f.includeCutset {
-				idx += len(f.cutset)
-			}
+	trimLeft := func() int {
+		idx := bytes.Index(src, f.cutset)
+		if idx != -1 {
 			src = src[idx:]
+			idx = 0
 		}
+		return idx
 	}
-	if f.mode == trimModeAll || f.mode == trimModeRight {
-		if idx := bytes.LastIndex(src, f.cutset); idx != -1 {
-			if f.includeCutset {
-				src = src[:idx]
+	trimRight := func() int {
+		idx := bytes.LastIndex(src, f.cutset)
+		if idx != -1 {
+			src = src[:idx+len(f.cutset)]
+		}
+		return idx
+	}
+
+	switch f.mode {
+	case trimModeLeft:
+		_ = trimLeft()
+		if f.includeCutset {
+			src = src[len(f.cutset):]
+		}
+	case trimModeRight:
+		idx := trimRight()
+		if f.includeCutset {
+			src = src[:idx]
+		}
+	case trimModeAll:
+		lIdx, rIdx := trimLeft(), trimRight()
+		if f.includeCutset {
+			// same cutset index OR cutset indexes intersect -> empty
+			if lIdx == rIdx && lIdx != -1 ||
+				lIdx != -1 && rIdx != -1 && (lIdx+len(f.cutset) >= rIdx) {
+				src = src[:0]
 			} else {
-				src = src[:idx+len(f.cutset)]
+				src = src[len(f.cutset):rIdx]
 			}
 		}
 	}
