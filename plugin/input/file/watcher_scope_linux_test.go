@@ -24,7 +24,7 @@ func TestWatcherFlatPatternsExcludeSnapshotTree(t *testing.T) {
 	containerd := filepath.Join(root, "containerd")
 	snapshots := filepath.Join(containerd, "snapshots")
 	for _, dir := range []string{logs, snapshots} {
-		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.MkdirAll(dir, 0o755))
 	}
 	events := make(chan string, 32)
 	ctl := metric.NewCtl("scope", prometheus.NewRegistry(), time.Minute, 0)
@@ -44,10 +44,10 @@ func TestWatcherFlatPatternsExcludeSnapshotTree(t *testing.T) {
 	require.False(t, watches[info.Sys().(*syscall.Stat_t).Ino], "flat log masks must not install recursive snapshot watches")
 
 	for _, path := range []string{filepath.Join(logs, "kubelet.log"), filepath.Join(containerd, "containerd.log")} {
-		require.NoError(t, os.WriteFile(path, []byte("before rotation\n"), 0600))
+		require.NoError(t, os.WriteFile(path, []byte("before rotation\n"), 0o600))
 		waitWatcherPath(t, events, path)
 		require.NoError(t, os.Rename(path, path+".1"))
-		require.NoError(t, os.WriteFile(path, []byte("after rotation\n"), 0600))
+		require.NoError(t, os.WriteFile(path, []byte("after rotation\n"), 0o600))
 		waitWatcherPath(t, events, path+".1", path)
 	}
 }
@@ -70,9 +70,9 @@ func testWatcherNewDirectory(t *testing.T, pattern string) {
 		func(_ notify.Event, path string, _ os.FileInfo) { events <- path }, false, ctl.RegisterGauge("queue", ""), zap.NewNop().Sugar())
 	w.start()
 	defer w.stop()
-	path := filepath.Join(root, "new/deep/app.log")
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
-	require.NoError(t, os.WriteFile(path, []byte("marker\n"), 0600))
+	path := filepath.Join(root, "new", "deep", "app.log")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte("marker\n"), 0o600))
 	waitWatcherPath(t, events, path)
 }
 
