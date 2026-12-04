@@ -812,10 +812,22 @@ func TestFilterApply(t *testing.T) {
 			want:         ` message END trailing`,
 		},
 		{
+			name:         "ok_trim_to_left_include_cutset_not_found",
+			substitution: `${field|trim_to("left","BBB",true)}`,
+			data:         `leadingAAAtrailing`,
+			want:         `leadingAAAtrailing`,
+		},
+		{
 			name:         "ok_trim_to_right_include_cutset",
 			substitution: `${field|trim_to("right","END",true)}`,
 			data:         `leading END message END trailing`,
 			want:         `leading END message `,
+		},
+		{
+			name:         "ok_trim_to_right_include_cutset_not_found",
+			substitution: `${field|trim_to("right","BBB",true)}`,
+			data:         `leadingAAAtrailing`,
+			want:         `leadingAAAtrailing`,
 		},
 		{
 			name:         "ok_trim_to_all_include_cutset_same_cutset_1",

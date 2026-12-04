@@ -31,13 +31,13 @@ func (f *TrimToFilter) Apply(src []byte, _ []byte) []byte {
 
 	switch f.mode {
 	case trimModeLeft:
-		_ = trimLeft()
-		if f.includeCutset {
+		idx := trimLeft()
+		if f.includeCutset && idx != -1 {
 			src = src[len(f.cutset):]
 		}
 	case trimModeRight:
 		idx := trimRight()
-		if f.includeCutset {
+		if f.includeCutset && idx != -1 {
 			src = src[:idx]
 		}
 	case trimModeAll:
