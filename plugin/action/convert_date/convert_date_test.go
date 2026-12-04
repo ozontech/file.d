@@ -13,7 +13,10 @@ import (
 )
 
 func TestConvert(t *testing.T) {
-	config := &Config{SourceFormats: []string{"rfc3339nano", "rfc3339", "ansic", xtime.UnixTime, "nginx_errorlog"}}
+	config := &Config{
+		SourceFormats:          []string{"rfc3339nano", "rfc3339", "ansic", xtime.UnixTime, "nginx_errorlog"},
+		FallbackSourceTimeZone: "UTC",
+	}
 	test.NewConfig(config, nil)
 
 	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
@@ -65,11 +68,11 @@ func TestConvertFail(t *testing.T) {
 // always renders the output in UTC. Source formats are grouped into three
 // kinds: those that carry timezone info (rfc-like with an offset or Z), unix
 // epoch numbers, and formats without timezone info. Target formats cover the
-// same three kinds. Every input group is additionally exercised both without a
-// fallback (the default UTC) and with a non-UTC fallback. Every source value
-// encodes the same instant (2022-02-07T13:06:14Z), so a correct conversion must
-// produce identical output per target group regardless of the source group and
-// the fallback variant.
+// same three kinds. Every input group is additionally exercised both with a
+// UTC fallback and with a non-UTC fallback. Every source value encodes the
+// same instant (2022-02-07T13:06:14Z), so a correct conversion must produce
+// identical output per target group regardless of the source group and the
+// fallback variant.
 func TestConvertOutputIsUTC(t *testing.T) {
 	const (
 		wantRFC3339 = "2022-02-07T13:06:14Z"
@@ -89,7 +92,7 @@ func TestConvertOutputIsUTC(t *testing.T) {
 		// usesFallback marks groups whose value is interpreted using the
 		// fallback zone (i.e. the format carries no timezone info).
 		usesFallback bool
-		// inputUTC is used with the default UTC fallback.
+		// inputUTC is used with the UTC fallback.
 		inputUTC string
 		// inputNonUTC is used with the non-UTC fallback; equal to inputUTC for
 		// timezone-aware and unix formats, whose fallback is irrelevant.
@@ -113,8 +116,8 @@ func TestConvertOutputIsUTC(t *testing.T) {
 		},
 		{
 			// without timezone: same instant read in the fallback zone. With
-			// the default UTC fallback it is 13:06:14, with Berlin (+01:00)
-			// it is 14:06:14, both == 13:06:14Z.
+			// the UTC fallback it is 13:06:14, with Berlin (+01:00) it is
+			// 14:06:14, both == 13:06:14Z.
 			name:          "without_timezone",
 			sourceFormats: []string{"nginx_errorlog"},
 			usesFallback:  true,
@@ -150,16 +153,16 @@ func TestConvertOutputIsUTC(t *testing.T) {
 	}
 
 	for _, src := range sources {
-		// For every input group run both the default (UTC) fallback and an
-		// explicit non-UTC fallback.
+		// For every input group run both a UTC fallback and an explicit
+		// non-UTC fallback.
 		fallbackVariants := []struct {
 			name                   string
 			fallbackSourceTimeZone string
 			input                  string
 		}{
 			{
-				name:                   "without_fallback",
-				fallbackSourceTimeZone: "",
+				name:                   "utc_fallback",
+				fallbackSourceTimeZone: "UTC",
 				input:                  src.inputUTC,
 			},
 			{
