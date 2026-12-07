@@ -25,9 +25,9 @@ Compressed files format.
 
 <br>
 
-**`time_layout`** *`string`* *`default=2006-01-02 15:04:05`* 
+**`time_layout`** *`string`* *`default=01-02-2006_15:04:05`* 
 
-Layout is added to targetFile after sealing up. Determines result file name
+Time layout is added to targetFile after sealing up. Determines result file name
 
 <br>
 
