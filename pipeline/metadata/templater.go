@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"text/template"
@@ -46,13 +47,19 @@ func NewMetaTemplate(source string) *MetaTemplate {
 	return &MetaTemplate{Template: tmpl, Source: source}
 }
 
+type metaValue struct {
+	key string
+	typ ValueType
+}
+
 type MetaTemplater struct {
-	templates    map[string]*MetaTemplate
-	singleValues map[string]string
-	valueTypes   *orderedmap.OrderedMap[string, ValueType]
-	poolBuffer   sync.Pool
-	logger       *zap.Logger
-	cache        *lru.Cache[uint64, MetaData]
+	templates     map[string]*MetaTemplate
+	singleValues  map[string]string
+	orderedValues []metaValue
+	poolValues    sync.Pool
+	poolBuffer    sync.Pool
+	logger        *zap.Logger
+	cache         *lru.Cache[uint64, MetaData]
 }
 
 func NewMetaTemplater(templates cfg.MetaTemplates, logger *zap.Logger, cacheSize int) *MetaTemplater {
@@ -118,7 +125,7 @@ func NewMetaTemplater(templates cfg.MetaTemplates, logger *zap.Logger, cacheSize
 		v := templates[k]
 		vals := singleValueRegex.FindStringSubmatch(v)
 		if len(vals) > 1 {
-			// "{{ .key }}" - signle value template
+			// "{{ .key }}" - single value template
 			singleValues[k] = vals[1]
 			valueTypes.Set(k, SingleValueType)
 		} else {
@@ -128,16 +135,27 @@ func NewMetaTemplater(templates cfg.MetaTemplates, logger *zap.Logger, cacheSize
 		}
 	}
 
+	// Flatten the ordered map once: the topological order never changes after construction,
+	// so the render path can iterate a plain slice instead of allocating and sorting on every call.
+	orderedValues := make([]metaValue, 0, valueTypes.Len())
+	for _, k := range valueTypes.Keys() {
+		typ, _ := valueTypes.Get(k)
+		orderedValues = append(orderedValues, metaValue{key: k, typ: typ})
+	}
+
 	cache, err := lru.New[uint64, MetaData](cacheSize)
 	if err != nil {
 		panic(err)
 	}
 
 	meta := MetaTemplater{
-		templates:    compiledTemplates,
-		singleValues: singleValues,
-		valueTypes:   valueTypes,
-		logger:       logger,
+		templates:     compiledTemplates,
+		singleValues:  singleValues,
+		orderedValues: orderedValues,
+		logger:        logger,
+		poolValues: sync.Pool{
+			New: func() any { return make(map[string]any) },
+		},
 		poolBuffer: sync.Pool{
 			New: func() any { return new(bytes.Buffer) },
 		},
@@ -153,19 +171,20 @@ type Data interface {
 }
 
 func (m *MetaTemplater) Render(data Data) (MetaData, error) {
-	initValues := data.GetData()
-	meta := MetaData{}
-
 	// Create a unique cache key based on the input data
 	cacheKey := data.GetCacheKey()
 
-	// Check if the result is already cached
+	// Check if the result is already cached before rendering anything
 	if cachedMeta, found := m.cache.Get(cacheKey); found {
 		return cachedMeta, nil
 	}
 
-	// for hold values
-	values := make(map[string]any, len(initValues)+m.valueTypes.Len())
+	initValues := data.GetData()
+	meta := MetaData{}
+
+	// Hold values that can reference both the initial data and already rendered meta fields.
+	// The map is pooled to avoid a fresh allocation on every cache miss.
+	values := m.poolValues.Get().(map[string]any)
 	for key, value := range initValues {
 		values[key] = value
 	}
@@ -176,20 +195,21 @@ func (m *MetaTemplater) Render(data Data) (MetaData, error) {
 		defer m.poolBuffer.Put(tplOutput)
 	}
 
-	// Iterate over the keys in valueTypes to process each template or single value
-	for _, k := range m.valueTypes.Keys() {
-		v, _ := m.valueTypes.Get(k)
-		if v == SingleValueType {
+	// Iterate in the precomputed topological order to process each template or single value
+	for _, mv := range m.orderedValues {
+		k := mv.key
+		if mv.typ == SingleValueType {
 			tmpl := m.singleValues[k]
 			if val, ok := values[tmpl]; ok {
-				meta[k] = fmt.Sprintf("%v", val)
-				values[k] = meta[k]
+				str := valueToString(val)
+				meta[k] = str
+				values[k] = str
 			} else {
 				m.logger.Error(
 					fmt.Sprintf("cannot render meta field %s: no value {{ .%s }}", k, tmpl),
 				)
 			}
-		} else if v == TemplateValueType {
+		} else if mv.typ == TemplateValueType {
 			tmpl := m.templates[k]
 			tplOutput.Reset()
 			err := tmpl.Template.Execute(tplOutput, values)
@@ -201,13 +221,36 @@ func (m *MetaTemplater) Render(data Data) (MetaData, error) {
 				)
 				meta[k] = err.Error()
 			} else {
-				meta[k] = tplOutput.String()
-				values[k] = meta[k]
+				str := tplOutput.String()
+				meta[k] = str
+				values[k] = str
 			}
 		}
 	}
 
 	m.cache.Add(cacheKey, meta)
 
+	clear(values)
+	m.poolValues.Put(values)
+
 	return meta, nil
+}
+
+func valueToString(value any) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case fmt.Stringer:
+		return v.String()
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case int:
+		return strconv.Itoa(v)
+	default:
+		return fmt.Sprintf("%v", value)
+	}
 }
