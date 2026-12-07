@@ -2,6 +2,8 @@ package file
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +14,6 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/gzip"
-
 	"github.com/klauspost/compress/zstd"
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/cfg/substitution"
@@ -43,6 +44,7 @@ type Plugin struct {
 	compressorPool sync.Pool
 	openFiles      map[string]*activeFile
 	nextIdxByPath  map[string]int
+	sealIdxFile    string // file with the next sealUp index per target path
 	staticPath     string // staticPath is target_file if it has no dynamic fields
 
 	sealUpTickerDone chan struct{} // closed when sealUpTicker goroutine returns
@@ -67,10 +69,10 @@ type activeFile struct {
 }
 
 type data struct {
-	outBuf  []byte
-	pathOps []substitution.SubstitutionOp
-	pathBuf []byte
-	groups  map[string]*[]*pipeline.Event
+	outBuf       []byte
+	pathOps      []substitution.SubstitutionOp
+	pathBuf      []byte
+	eventsByPath map[string]*[]*pipeline.Event
 }
 
 const (
@@ -105,8 +107,8 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
-	// > Layout is added to targetFile after sealing up. Determines result file name
-	TimeLayout string `json:"time_layout" default:"2006-01-02 15:04:05"` // *
+	// > Time layout is added to targetFile after sealing up. Determines result file name
+	TimeLayout string `json:"time_layout" default:"01-02-2006_15:04:05"` // *
 
 	// > @3@4@5@6
 	// >
@@ -158,6 +160,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
 	p.openFiles = make(map[string]*activeFile)
 	p.nextIdxByPath = make(map[string]int)
+	p.sealIdxFile = filepath.Join(prefixDir(p.config.TargetFile), "seal_idx.json")
+	p.loadSealIdx()
 	p.sealUpTickerDone = make(chan struct{})
 
 	pathOps, err := substitution.ParseSubstitution(p.config.TargetFile, nil, p.logger.Desugar())
@@ -235,7 +239,7 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) {
 		if p.staticPath == "" {
 			d.pathOps, _ = substitution.ParseSubstitution(p.config.TargetFile, nil, p.logger.Desugar())
 			d.pathBuf = make([]byte, 0, len(p.config.TargetFile))
-			d.groups = make(map[string]*[]*pipeline.Event)
+			d.eventsByPath = make(map[string]*[]*pipeline.Event)
 		}
 		*workerData = d
 	}
@@ -260,15 +264,15 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) {
 	// groups events by paths
 	batch.ForEach(func(event *pipeline.Event) {
 		data.pathBuf = p.buildTargetPath(data.pathBuf[:0], data.pathOps, event)
-		if events, ok := data.groups[string(data.pathBuf)]; ok {
+		if events, ok := data.eventsByPath[string(data.pathBuf)]; ok {
 			*events = append(*events, event)
 			return
 		}
-		data.groups[string(data.pathBuf)] = &[]*pipeline.Event{event}
+		data.eventsByPath[string(data.pathBuf)] = &[]*pipeline.Event{event}
 	})
-	defer clear(data.groups)
+	defer clear(data.eventsByPath)
 
-	for path, events := range data.groups {
+	for path, events := range data.eventsByPath {
 		outBuf := data.outBuf[:0]
 		for _, event := range *events {
 			outBuf, _ = event.Encode(outBuf)
@@ -284,8 +288,8 @@ func (p *Plugin) fileSealUpTicker(ctx context.Context) {
 	for {
 		timer := time.NewTimer(delay)
 		select {
-		case <-timer.C:
-			delay = p.sealUpExpired(time.Now())
+		case t := <-timer.C:
+			delay = p.sealUpExpired(t)
 		case <-ctx.Done():
 			timer.Stop()
 			return
@@ -351,7 +355,6 @@ func (p *Plugin) openActive(targetPath string) *activeFile {
 	// can't be recovered from the directory, reuse the cached one.
 	if nextIdx, ok := p.nextIdxByPath[targetPath]; ok {
 		active.sealUpIdx = nextIdx
-		delete(p.nextIdxByPath, targetPath)
 	} else {
 		active.sealUpIdx = p.nextSealUpIdx(active)
 	}
@@ -426,6 +429,7 @@ func (p *Plugin) sealUpExpired(now time.Time) time.Duration {
 	defer p.mu.Unlock()
 
 	next := p.config.RetentionInterval_
+	idxChanged := false
 	for path, active := range p.openFiles {
 		if active.sealUpAt.After(now) {
 			next = min(next, active.sealUpAt.Sub(now))
@@ -452,17 +456,24 @@ func (p *Plugin) sealUpExpired(now time.Time) time.Duration {
 				}
 			}
 			p.nextIdxByPath[path] = active.sealUpIdx
+			idxChanged = true
 			delete(p.openFiles, path)
 			continue
 		}
 
 		if sealed {
 			p.createNew(active, now)
+			p.nextIdxByPath[path] = active.sealUpIdx
+			idxChanged = true
 		} else {
 			// empty file with static path: keep writing into it, check on the next tick
 			active.sealUpAt = now.Add(p.config.RetentionInterval_)
 		}
 		next = min(next, active.sealUpAt.Sub(now))
+	}
+
+	if idxChanged {
+		p.saveSealIdx()
 	}
 
 	return next
@@ -546,10 +557,16 @@ func (p *Plugin) buildTargetPath(dst []byte, pathOps []substitution.Substitution
 			raw := op.Data[0]
 			if ts.IsZero() && strings.Contains(raw, "%") {
 				for _, field := range [...]string{"timestamp", "time", "ts"} {
-					if node := event.Root.Dig(field).AsString(); node != "" {
-						ts, _ = time.Parse(p.config.TimeLayout, node)
-						break
+					node := event.Root.Dig(field).AsString()
+					if node == "" {
+						continue
 					}
+					parsed, err := time.Parse(p.config.TimeLayout, node)
+					if err != nil {
+						continue
+					}
+					ts = parsed
+					break
 				}
 			}
 			if len(dst) > 0 && dst[len(dst)-1] == '/' && strings.HasPrefix(raw, "/") {
@@ -623,4 +640,36 @@ func (p *Plugin) getCompressor(w io.Writer) (compressor, error) {
 	}
 
 	return p.newCompressor(w)
+}
+
+func (p *Plugin) loadSealIdx() {
+	data, err := os.ReadFile(p.sealIdxFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		p.logger.Warnf("can't read seal index file %s: %s", p.sealIdxFile, err)
+		return
+	}
+	if err := json.Unmarshal(data, &p.nextIdxByPath); err != nil {
+		p.logger.Warnf("can't parse seal index file %s: %s", p.sealIdxFile, err)
+	}
+}
+
+func (p *Plugin) saveSealIdx() {
+	data, err := json.Marshal(p.nextIdxByPath)
+	if err != nil {
+		p.logger.Errorf("can't marshal seal index state: %s", err)
+		return
+	}
+	if err := os.WriteFile(p.sealIdxFile, data, 0o644); err != nil {
+		p.logger.Errorf("can't write seal index state %s: %s", p.sealIdxFile, err)
+	}
+}
+
+func prefixDir(targetFile string) string {
+	if idx := strings.IndexAny(targetFile, "$%"); idx != -1 {
+		targetFile = targetFile[:idx]
+	}
+	return filepath.Dir(targetFile)
 }
