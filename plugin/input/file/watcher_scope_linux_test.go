@@ -52,6 +52,27 @@ func TestWatcherFlatPatternsExcludeSnapshotTree(t *testing.T) {
 	}
 }
 
+func TestWatcherFlatPatternsScanSharedDirectoryOnce(t *testing.T) {
+	dir := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	require.NoError(t, os.Symlink(dir, alias))
+	logPath := filepath.Join(dir, "app.log")
+	textPath := filepath.Join(dir, "app.txt")
+	for _, path := range []string{logPath, textPath} {
+		require.NoError(t, os.WriteFile(path, []byte("marker\n"), 0o600))
+	}
+
+	events := make(chan string, 32)
+	ctl := metric.NewCtl("scope", prometheus.NewRegistry(), time.Minute, 0)
+	w := NewWatcher(dir, Paths{Include: []string{filepath.Join(dir, "*.log"), filepath.Join(alias, "*.txt")}},
+		func(_ notify.Event, path string, _ os.FileInfo) { events <- path }, false, ctl.RegisterGauge("queue", ""), zap.NewNop().Sugar())
+	w.start()
+	defer w.stop()
+
+	require.Len(t, events, 2)
+	require.ElementsMatch(t, []string{logPath, textPath}, []string{<-events, <-events})
+}
+
 func TestWatcherRecursivePatternDiscoversNewDirectories(t *testing.T) {
 	testWatcherNewDirectory(t, "**/app.log")
 }
@@ -66,8 +87,8 @@ func testWatcherNewDirectory(t *testing.T, pattern string) {
 	otherPath := filepath.Join(root, "other.log")
 	events := make(chan string, 32)
 	ctl := metric.NewCtl("scope", prometheus.NewRegistry(), time.Minute, 0)
-	// the second path keeps the common ancestor present when the first parent is missing
-	w := NewWatcher(root, Paths{Include: []string{filepath.Join(root, pattern), otherPath}},
+	// the root path keeps the common ancestor present when the nested parent is missing
+	w := NewWatcher(root, Paths{Include: []string{otherPath, filepath.Join(root, pattern)}},
 		func(_ notify.Event, path string, _ os.FileInfo) { events <- path }, false, ctl.RegisterGauge("queue", ""), zap.NewNop().Sugar())
 	w.start()
 	defer w.stop()

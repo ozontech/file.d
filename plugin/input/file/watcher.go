@@ -46,6 +46,7 @@ func NewWatcher(
 
 func (w *watcher) start() {
 	w.flat = true
+	seenBasePaths := make(map[string]struct{}, len(w.paths.Include))
 	for i, pattern := range w.paths.Include {
 		// /var/lib/docker/containers/**/*-json.log -> /var/lib/docker/containers
 		basePattern, suffix := doublestar.SplitPattern(pattern)
@@ -57,6 +58,10 @@ func (w *watcher) start() {
 			panic(err)
 		}
 		w.paths.Include[i] = strings.Replace(w.paths.Include[i], basePattern, allLinksResolvedPath, 1)
+		if _, seen := seenBasePaths[allLinksResolvedPath]; seen {
+			continue
+		}
+		seenBasePaths[allLinksResolvedPath] = struct{}{}
 		w.basePaths = append(w.basePaths, allLinksResolvedPath)
 		// keep recursive discovery when an include directory does not exist yet
 		if info, err := os.Stat(allLinksResolvedPath); err != nil || !info.IsDir() {
