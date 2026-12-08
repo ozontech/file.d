@@ -77,6 +77,41 @@ resources: {}
   #   cpu: 100m
   #   memory: 128Mi
 
+# Kubernetes probes for the File.d container.
+# They check the admin HTTP server (port "metrics" = 9000):
+#   - startupProbe:   /ready, succeeds only after all pipelines and plugins are initialized
+#   - readinessProbe: /ready, reflects whether File.d is ready to accept events
+#   - livenessProbe:  /live, reflects whether the process is alive
+startupProbe:
+  enabled: true
+  httpGet:
+    path: /ready
+    port: metrics
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 30
+  successThreshold: 1
+
+readinessProbe:
+  enabled: true
+  httpGet:
+    path: /ready
+    port: metrics
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+  successThreshold: 1
+
+livenessProbe:
+  enabled: true
+  httpGet:
+    path: /live
+    port: metrics
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+  successThreshold: 1
+
 # Additional volumes on the output Deployment definition.
 volumes: []
 # - name: foo
