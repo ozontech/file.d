@@ -276,25 +276,26 @@ func (jp *jobProvider) resolveMoveToDir() {
 
 	moveToDirWithSep := moveToDir + string(os.PathSeparator)
 
-	for _, pattern := range jp.config.Paths.Include {
-		base, _ := doublestar.SplitPattern(pattern)
-		if !strings.HasPrefix(moveToDirWithSep, filepath.Clean(base)+string(os.PathSeparator)) {
-			continue
+	// moved files must not be read again, so an excluded move_to_dir is fine
+	moveToDirExcluded := false
+	for _, exclude := range jp.config.Paths.Exclude {
+		excludeBase, _ := doublestar.SplitPattern(exclude)
+		if strings.HasPrefix(moveToDirWithSep, filepath.Clean(excludeBase)+string(os.PathSeparator)) {
+			moveToDirExcluded = true
+			break
 		}
+	}
 
-		excluded := false
-		for _, exclude := range jp.config.Paths.Exclude {
-			excludeBase, _ := doublestar.SplitPattern(exclude)
-			if strings.HasPrefix(moveToDirWithSep, filepath.Clean(excludeBase)+string(os.PathSeparator)) {
-				excluded = true
-				break
+	if !moveToDirExcluded {
+		for _, include := range jp.config.Paths.Include {
+			base, _ := doublestar.SplitPattern(include)
+			if strings.HasPrefix(moveToDirWithSep, filepath.Clean(base)+string(os.PathSeparator)) {
+				jp.logger.Fatalf(
+					"move_to_dir %s is inside watched path %s, moved files will be read again",
+					moveToDir,
+					filepath.Clean(base),
+				)
 			}
-		}
-		if !excluded {
-			jp.logger.Fatalf(
-				"move_to_dir %s is inside watched path %s, moved files will be read again; move it outside or add it to paths.exclude",
-				moveToDir, filepath.Clean(base),
-			)
 		}
 	}
 
@@ -710,7 +711,6 @@ func (jp *jobProvider) canMove(job *Job) bool {
 	match, err := doublestar.PathMatch(jp.config.MoveFilenamePattern, filepath.Base(job.filename))
 	if err != nil {
 		jp.logger.Errorf("wrong move_filename_pattern %s: %s", jp.config.MoveFilenamePattern, err)
-		return false
 	}
 	return match
 }
@@ -851,6 +851,8 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 
 	offset := job.seek(0, io.SeekCurrent, "maintenance")
 
+	// resume the job if the file has new data since it was read to the end. Compressed
+	// files can't be seeked, so their offset is always 0 and the size saved at EOF is used
 	if job.isCompressed {
 		if stat.Size() != job.eofReadInfo.getSize() {
 			jp.tryResumeJobAndUnlock(job, filename)
@@ -879,7 +881,6 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 		panic("")
 	}
 
-	// todo: here we may have symlink opened, so handle it
 	file, err = os.Open(filename)
 	if err != nil {
 		// the file could be renamed, look it up by inode

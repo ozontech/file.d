@@ -80,7 +80,7 @@ func TestNextSealUpIdx(t *testing.T) {
 			createDir(t, dir)
 			p := newTestPlugin(t, &Config{TimeLayout: "01"})
 
-			got := p.nextSealUpIdx(&activeFile{dir: dir, name: strings.TrimSuffix(file, extension), ext: extension})
+			got := p.nextSealUpIdx(&activeFile{dir: dir, name: strings.TrimSuffix(file, extension), ext: extension}, dir+file)
 			require.Equal(t, tt.want, got)
 		})
 	}

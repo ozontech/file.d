@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,13 +12,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/klauspost/compress/gzip"
-	"github.com/klauspost/compress/zstd"
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/cfg/substitution"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
-	"github.com/pierrec/lz4/v4"
 	"go.uber.org/zap"
 )
 
@@ -107,7 +103,20 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
-	// > Time layout is added to targetFile after sealing up. Determines result file name
+	// > Compression level. Ignored if `compression` is `none`.
+	CompressionLevel string `json:"compression_level" default:"fast" options:"fast|default|slow"` // *
+
+	// > @3@4@5@6
+	// >
+	// > Event field to take the date from for `%y`, `%m`, `%d` in `target_file`.
+	// > The value is parsed with `time_layout`. If the field is missing or its value can't be parsed, the current time is used.
+	TimeField  cfg.FieldSelector `json:"time_field" default:"timestamp" parse:"selector"` // *
+	TimeField_ []string
+
+	// > @3@4@5@6
+	// >
+	// > Time layout is added to targetFile after sealing up. Determines result file name.
+	// > It is also used to parse the `time_field` value.
 	TimeLayout string `json:"time_layout" default:"01-02-2006_15:04:05"` // *
 
 	// > @3@4@5@6
@@ -140,6 +149,11 @@ type Config struct {
 	// > File mode for log files
 	FileMode  cfg.Base8 `json:"file_mode" default:"0666" parse:"base8"` // *
 	FileMode_ int64
+
+	// > @3@4@5@6
+	// >
+	// > After a write error, fall with a non-zero exit code or skip the batch.
+	FatalOnFailedWrite bool `json:"fatal_on_failed_write" default:"true"` // *
 }
 
 func init() {
@@ -219,11 +233,11 @@ func (p *Plugin) Stop() {
 	for _, active := range p.openFiles {
 		if active.compressor != nil && active.compressorReceivedData {
 			if err := active.compressor.Close(); err != nil {
-				p.logger.Fatalf("can't finalize %s compressor for %s on stop: %s", p.config.Compression, active.file.Name(), err)
+				p.logger.Errorf("can't finalize %s compressor for %s on stop: %s", p.config.Compression, active.file.Name(), err)
 			}
 		}
 		if err := active.file.Close(); err != nil {
-			p.logger.Fatalf("can't close file %s on stop: %s", active.file.Name(), err)
+			p.logger.Errorf("can't close file %s on stop: %s", active.file.Name(), err)
 		}
 	}
 }
@@ -301,7 +315,7 @@ func (p *Plugin) write(path string, data []byte) {
 	p.mu.RLock()
 	if active, ok := p.openFiles[path]; ok {
 		if err := active.write(data); err != nil {
-			p.logger.Fatalf("can't write into the file %s: %s", active.file.Name(), err)
+			p.onWriteError(active, err)
 		}
 		p.mu.RUnlock()
 		return
@@ -316,7 +330,7 @@ func (p *Plugin) write(path string, data []byte) {
 		p.openFiles[path] = active
 	}
 	if err := active.write(data); err != nil {
-		p.logger.Fatalf("can't write into the file %s: %s", active.file.Name(), err)
+		p.onWriteError(active, err)
 	}
 }
 
@@ -351,13 +365,7 @@ func (p *Plugin) openActive(targetPath string) *activeFile {
 		p.logger.Fatalf("can't create target dir %s: %s", active.dir, err)
 	}
 
-	// rotated file may already be gone, moved or removed after seal, so the index
-	// can't be recovered from the directory, reuse the cached one.
-	if nextIdx, ok := p.nextIdxByPath[targetPath]; ok {
-		active.sealUpIdx = nextIdx
-	} else {
-		active.sealUpIdx = p.nextSealUpIdx(active)
-	}
+	active.sealUpIdx = p.nextSealUpIdx(active, targetPath)
 
 	switch p.config.Compression {
 	case "gzip":
@@ -519,7 +527,13 @@ func (p *Plugin) sealUpFile(now time.Time, active *activeFile) bool {
 }
 
 // nextSealUpIdx returns the index for the next sealed file.
-func (p *Plugin) nextSealUpIdx(active *activeFile) int {
+func (p *Plugin) nextSealUpIdx(active *activeFile, targetPath string) int {
+	// rotated file may already be gone, moved or removed after seal, so the index
+	// can't be recovered from the directory, reuse the cached one.
+	if idx, ok := p.nextIdxByPath[targetPath]; ok {
+		return idx
+	}
+
 	matches, err := os.ReadDir(active.dir)
 	if err != nil {
 		p.logger.Panic(err)
@@ -556,17 +570,10 @@ func (p *Plugin) buildTargetPath(dst []byte, pathOps []substitution.Substitution
 		case substitution.SubstitutionOpKindRaw:
 			raw := op.Data[0]
 			if ts.IsZero() && strings.Contains(raw, "%") {
-				for _, field := range [...]string{"timestamp", "time", "ts"} {
-					node := event.Root.Dig(field).AsString()
-					if node == "" {
-						continue
-					}
-					parsed, err := time.Parse(p.config.TimeLayout, node)
-					if err != nil {
-						continue
-					}
+				ts = time.Now()
+				node := event.Root.Dig(p.config.TimeField_...).AsString()
+				if parsed, err := time.Parse(p.config.TimeLayout, node); err == nil {
 					ts = parsed
-					break
 				}
 			}
 			if len(dst) > 0 && dst[len(dst)-1] == '/' && strings.HasPrefix(raw, "/") {
@@ -604,44 +611,6 @@ func (p *Plugin) buildTargetPath(dst []byte, pathOps []substitution.Substitution
 	return dst
 }
 
-type compressor interface {
-	io.WriteCloser
-	Reset(io.Writer)
-}
-
-func (p *Plugin) newCompressor(w io.Writer) (compressor, error) {
-	switch p.config.Compression {
-	case "none":
-		return nil, nil
-	case "gzip":
-		return gzip.NewWriterLevel(w, gzip.BestSpeed)
-	case "zstd":
-		return zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedFastest))
-	case "lz4":
-		w := lz4.NewWriter(w)
-		if err := w.Apply(lz4.BlockSizeOption(lz4.Block256Kb)); err != nil {
-			return nil, err
-		}
-		return w, nil
-	default:
-		return nil, fmt.Errorf("unsupported compression %s", p.config.Compression)
-	}
-}
-
-func (p *Plugin) getCompressor(w io.Writer) (compressor, error) {
-	if p.config.Compression == "none" {
-		return nil, nil
-	}
-
-	if v := p.compressorPool.Get(); v != nil {
-		c := v.(compressor)
-		c.Reset(w)
-		return c, nil
-	}
-
-	return p.newCompressor(w)
-}
-
 func (p *Plugin) loadSealIdx() {
 	data, err := os.ReadFile(p.sealIdxFile)
 	if errors.Is(err, os.ErrNotExist) {
@@ -665,6 +634,13 @@ func (p *Plugin) saveSealIdx() {
 	if err := os.WriteFile(p.sealIdxFile, data, 0o644); err != nil {
 		p.logger.Errorf("can't write seal index state %s: %s", p.sealIdxFile, err)
 	}
+}
+
+func (p *Plugin) onWriteError(active *activeFile, err error) {
+	if p.config.FatalOnFailedWrite {
+		p.logger.Fatalf("can't write into the file %s: %s", active.file.Name(), err)
+	}
+	p.logger.Errorf("can't write into the file %s: %s", active.file.Name(), err)
 }
 
 func prefixDir(targetFile string) string {

@@ -25,9 +25,23 @@ Compressed files format.
 
 <br>
 
+**`compression_level`** *`string`* *`default=fast`* *`options=fast|default|slow`* 
+
+Compression level. Ignored if `compression` is `none`.
+
+<br>
+
+**`time_field`** *`cfg.FieldSelector`* *`default=timestamp`* 
+
+Event field to take the date from for `%y`, `%m`, `%d` in `target_file`.
+The value is parsed with `time_layout`. If the field is missing or its value can't be parsed, the current time is used.
+
+<br>
+
 **`time_layout`** *`string`* *`default=01-02-2006_15:04:05`* 
 
-Time layout is added to targetFile after sealing up. Determines result file name
+Time layout is added to targetFile after sealing up. Determines result file name.
+It is also used to parse the `time_field` value.
 
 <br>
 
@@ -59,6 +73,12 @@ After this timeout batch will be sent even if batch isn't completed.
 **`file_mode`** *`cfg.Base8`* *`default=0666`* 
 
 File mode for log files
+
+<br>
+
+**`fatal_on_failed_write`** *`bool`* *`default=true`* 
+
+After a write error, fall with a non-zero exit code or skip the batch.
 
 <br>
 

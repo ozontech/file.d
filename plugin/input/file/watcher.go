@@ -65,12 +65,6 @@ func (w *watcher) start() {
 		w.paths.Exclude[i] = strings.Replace(w.paths.Exclude[i], basePattern, allLinksResolvedPath, 1)
 	}
 
-	// the watched dir may be created later by another pipeline
-	for _, basePath := range w.basePaths {
-		if err := os.MkdirAll(basePath, os.ModePerm); err != nil {
-			w.logger.Errorf("can't create watch dir %s: %s", basePath, err)
-		}
-	}
 	w.commonPath = commonPathPrefix(w.basePaths)
 
 	w.logger.Infof(
