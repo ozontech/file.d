@@ -63,17 +63,19 @@ func TestWatcherFlatPatternsDiscoverMissingDirectories(t *testing.T) {
 func testWatcherNewDirectory(t *testing.T, pattern string) {
 	t.Helper()
 	root := t.TempDir()
+	otherPath := filepath.Join(root, "other.log")
 	events := make(chan string, 32)
 	ctl := metric.NewCtl("scope", prometheus.NewRegistry(), time.Minute, 0)
 	// the second path keeps the common ancestor present when the first parent is missing
-	w := NewWatcher(root, Paths{Include: []string{filepath.Join(root, pattern), filepath.Join(root, "other.log")}},
+	w := NewWatcher(root, Paths{Include: []string{filepath.Join(root, pattern), otherPath}},
 		func(_ notify.Event, path string, _ os.FileInfo) { events <- path }, false, ctl.RegisterGauge("queue", ""), zap.NewNop().Sugar())
 	w.start()
 	defer w.stop()
+	require.NoError(t, os.WriteFile(otherPath, []byte("marker\n"), 0o600))
 	path := filepath.Join(root, "new", "deep", "app.log")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	require.NoError(t, os.WriteFile(path, []byte("marker\n"), 0o600))
-	waitWatcherPath(t, events, path)
+	waitWatcherPath(t, events, otherPath, path)
 }
 
 func waitWatcherPath(t *testing.T, events <-chan string, paths ...string) {
