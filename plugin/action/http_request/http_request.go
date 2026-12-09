@@ -97,19 +97,23 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		p.logger.Fatal("invalid config", zap.Error(err))
 	}
 
+	if err := validateSuccessCodes(p.config.SuccessCodes); err != nil {
+		p.logger.Fatal("invalid config", zap.Error(err))
+	}
+
 	_, isTLS, err := getAddrFromURL(p.config.Address)
 	if err != nil {
 		p.logger.Fatal("invalid address", zap.String("address", p.config.Address), zap.Error(err))
 	}
 
-	tlsConfig := p.config.TLS
+	tlsConfig := &p.config.TLS
 
 	if err := validateTLSConfig(tlsConfig); err != nil {
 		p.logger.Fatal("invalid TLS config", zap.Error(err))
 	}
 
 	var tlsClientConfig *tls.Config
-	if tlsConfig != nil && (tlsConfig.CACert != "" || tlsConfig.ClientCert != "" || tlsConfig.ClientKey != "" || tlsConfig.Insecure) {
+	if tlsConfig.CACert != "" || tlsConfig.ClientCert != "" || tlsConfig.ClientKey != "" || tlsConfig.Insecure {
 		tlsBuilder := xtls.NewConfigBuilder()
 		if tlsConfig.CACert != "" {
 			if err := tlsBuilder.AppendCARoot(tlsConfig.CACert); err != nil {
@@ -121,9 +125,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 				p.logger.Fatal("can't append X509 key pair", zap.Error(err))
 			}
 		}
-		if tlsConfig.Insecure {
-			tlsBuilder.SetSkipVerify(true)
-		}
+		tlsBuilder.SetSkipVerify(tlsConfig.Insecure)
 		tlsClientConfig = tlsBuilder.Build()
 	}
 
@@ -144,6 +146,9 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 
 	p.paramFields = make(map[string][]string, len(p.config.Params))
 	for name, fieldSelector := range p.config.Params {
+		if fieldSelector == "" {
+			p.logger.Fatal("param field selector must not be empty", zap.String("param", name))
+		}
 		p.paramFields[name] = cfg.ParseFieldSelector(fieldSelector)
 	}
 
@@ -186,6 +191,12 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl, prefix string) {
 	p.requestsMetric = ctl.RegisterCounterVec(requestsMetricName, "Total HTTP requests", "result")
 	p.latencyMetric = ctl.RegisterHistogram(latencyMetricName, "HTTP request latency in seconds", metric.SecondsBucketsDetailed)
 }
+
+const (
+	maxResponseBodySizeActionFail     = "fail"
+	maxResponseBodySizeActionTruncate = "truncate"
+	maxResponseBodySizeActionSkip     = "skip"
+)
 
 var errResponseBodyTooLarge = errors.New("http response body exceeds max_response_body_size")
 
@@ -250,9 +261,6 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	address := p.buf.String()
 
 	successCodes := p.config.SuccessCodes
-	if len(successCodes) == 0 {
-		successCodes = []int{http.StatusOK}
-	}
 
 	// Measure total request time including retries
 	startTime := time.Now()
@@ -336,17 +344,38 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 
 		if p.config.ResponseField != "" {
 			body, err := p.readResponseBody(resp.Body)
-			if err != nil {
+			if err != nil && !errors.Is(err, errResponseBodyTooLarge) {
 				p.logger.Error("failed to read http response body",
 					zap.String("address", address),
 					zap.String("method", p.config.Method),
 					zap.Error(err),
 				)
 				p.requestsMetric.WithLabelValues("error").Inc()
-				if errors.Is(err, errResponseBodyTooLarge) {
+				return err
+			}
+
+			if errors.Is(err, errResponseBodyTooLarge) {
+				switch p.config.MaxResponseBodySizeAction {
+				case maxResponseBodySizeActionSkip:
+					p.logger.Warn("skipping oversized http response body",
+						zap.String("address", address),
+						zap.String("method", p.config.Method),
+					)
+					p.requestsMetric.WithLabelValues("success").Inc()
+					return nil
+				case maxResponseBodySizeActionTruncate:
+					p.logger.Warn("truncating oversized http response body",
+						zap.String("address", address),
+						zap.String("method", p.config.Method),
+					)
+				default:
+					p.logger.Error("http response body exceeds max_response_body_size",
+						zap.String("address", address),
+						zap.String("method", p.config.Method),
+					)
+					p.requestsMetric.WithLabelValues("error").Inc()
 					return backoff.Permanent(err)
 				}
-				return err
 			}
 
 			// Write the response body to the configured response_field.
@@ -365,8 +394,22 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 				return err
 			}
 			if maxSize > 0 && n > maxSize {
-				p.requestsMetric.WithLabelValues("error").Inc()
-				return backoff.Permanent(fmt.Errorf("%w: got at least %d bytes", errResponseBodyTooLarge, n))
+				err = fmt.Errorf("%w: got at least %d bytes", errResponseBodyTooLarge, n)
+				switch p.config.MaxResponseBodySizeAction {
+				case maxResponseBodySizeActionSkip:
+					p.logger.Warn("skipping oversized http response body",
+						zap.String("address", address),
+						zap.String("method", p.config.Method),
+					)
+				case maxResponseBodySizeActionTruncate:
+					p.logger.Warn("truncating oversized http response body",
+						zap.String("address", address),
+						zap.String("method", p.config.Method),
+					)
+				default:
+					p.requestsMetric.WithLabelValues("error").Inc()
+					return backoff.Permanent(err)
+				}
 			}
 		}
 
@@ -391,14 +434,10 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 
 func (p *Plugin) handleConfigError(msg string, level zapcore.Level, fields ...zap.Field) pipeline.ActionResult {
 	if p.config.FailOnError {
-		p.logger.Fatal(msg, fields...)
+		level = zapcore.FatalLevel
 	}
-	switch level {
-	case zapcore.ErrorLevel:
-		p.logger.Error(msg, fields...)
-	default:
-		p.logger.Warn(msg, fields...)
-	}
+	p.logger.Log(level, msg, fields...)
+
 	return pipeline.ActionDiscard
 }
 

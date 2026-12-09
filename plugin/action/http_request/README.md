@@ -85,9 +85,17 @@ Field name to store the HTTP response body.
 **`max_response_body_size`** *`string`* *`default=10 MiB`* 
 
 Maximum size of the HTTP response body.
-If the response body is larger, the request fails.
 Format: `<number> <unit>`, for example `10 MiB` or `500 KB`.
 `0 B` disables the limit.
+
+<br>
+
+**`max_response_body_size_action`** *`string`* *`default=fail`* *`options=fail|truncate|skip`* 
+
+Behavior when the response body exceeds `max_response_body_size`:
+* **`fail`** - the request is considered failed and is not retried;
+* **`truncate`** - the response body is truncated to `max_response_body_size`;
+* **`skip`** - the response body is ignored, the event is passed through unchanged.
 
 <br>
 
@@ -137,11 +145,12 @@ spent executing requests. Zero disables the limit. Must be non-negative.
 **`success_codes`** *`[]int`* *`default=200`* 
 
 List of HTTP status codes that are considered successful.
-An empty list is treated as `[200]`.
+Defaults to `[200]` when omitted. Must not be empty.
+Each code must be a known HTTP status code, otherwise the config is rejected.
 
 <br>
 
-**`tls`** *`*cfg.TLSConfig`* 
+**`tls`** *`cfg.TLSConfig`* 
 
 TLS configuration for the HTTP client.
 

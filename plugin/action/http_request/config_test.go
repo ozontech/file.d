@@ -125,6 +125,34 @@ func TestValidateRetryConfig(t *testing.T) {
 	}
 }
 
+func TestValidateSuccessCodes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		codes   []int
+		wantErr bool
+	}{
+		{name: "default", codes: []int{200}},
+		{name: "multiple codes", codes: []int{200, 201, 204}},
+		{name: "non-standard but known code", codes: []int{418}},
+		{name: "nil", codes: nil, wantErr: true},
+		{name: "empty", codes: []int{}, wantErr: true},
+		{name: "unknown code", codes: []int{200, 999}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateSuccessCodes(tt.codes)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestNewBackoffStrategyUnlimitedRetries(t *testing.T) {
 	t.Parallel()
 
@@ -201,6 +229,7 @@ func TestConfigDefaults(t *testing.T) {
 	assert.Equal(t, 2, c.RetentionExponentMultiplier)
 	assert.Equal(t, "1m", string(c.MaxElapsedTime))
 	assert.Equal(t, []int{200}, c.SuccessCodes)
+	assert.Equal(t, maxResponseBodySizeActionFail, c.MaxResponseBodySizeAction)
 }
 
 func TestConfigParsing(t *testing.T) {
@@ -224,6 +253,27 @@ func TestConfigParsing(t *testing.T) {
 	assert.Equal(t, 30*time.Second, pcfg.MaxElapsedTime_)
 	assert.Equal(t, []int{200, 204}, pcfg.SuccessCodes)
 	assert.Equal(t, "application/xml", pcfg.ContentType)
+}
+
+func TestConfigParsingTLS(t *testing.T) {
+	c := &Config{
+		Address: "https://example.com",
+		TLS: cfg.TLSConfig{
+			CACert:     "ca.pem",
+			ClientCert: "cert.pem",
+			ClientKey:  "key.pem",
+			Insecure:   true,
+		},
+	}
+
+	parsed := test.NewConfig(c, nil)
+	require.NotNil(t, parsed)
+
+	pcfg := parsed.(*Config)
+	assert.Equal(t, "ca.pem", pcfg.TLS.CACert)
+	assert.Equal(t, "cert.pem", pcfg.TLS.ClientCert)
+	assert.Equal(t, "key.pem", pcfg.TLS.ClientKey)
+	assert.True(t, pcfg.TLS.Insecure)
 }
 
 func TestFactory(t *testing.T) {
