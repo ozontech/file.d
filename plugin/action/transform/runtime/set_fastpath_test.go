@@ -137,7 +137,7 @@ func TestSetFastPathInvalidUTF8(t *testing.T) {
 	viaJSON := setViaJSON(t, a, "out", core.StringValue{V: bad})
 	viaFast := setViaTarget(t, b, "out", core.StringValue{V: bad})
 
-	require.Equal(t, `{"keep":1,"out":"bad\ufffd\ufffdutf8"}`, viaJSON)
+	require.Equal(t, "{\"keep\":1,\"out\":\"bad\ufffd\ufffdutf8\"}", viaJSON)
 	require.Equal(t, "{\"keep\":1,\"out\":\"bad\xff\xfeutf8\"}", viaFast)
 }
 
