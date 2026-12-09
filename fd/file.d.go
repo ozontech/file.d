@@ -400,10 +400,12 @@ func (f *FileD) serveReady(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
+	w.WriteHeader(http.StatusOK)
 	logger.Debug("ready OK")
 }
 
-func (f *FileD) serveLive(_ http.ResponseWriter, _ *http.Request) {
+func (f *FileD) serveLive(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
 	logger.Debug("live OK")
 }
 
