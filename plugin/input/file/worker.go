@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/zstd"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/pipeline/metadata"
 	k8s_meta "github.com/ozontech/file.d/plugin/input/k8s/meta"
@@ -98,33 +100,57 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			}
 		}
 
-		var reader io.Reader
-		if job.mimeType == "application/x-lz4" {
-			if isNotFileBeingWritten(file.Name()) {
-				// lz4 does not support appending, so we check that no one is writing to the file
+		if job.isCompressed {
+			if isFileBeingWritten(file.Name()) {
 				logger.Error("cannot process incomplete file. write in progress", zap.String("filename", file.Name()))
-				break
+				jobProvider.doneJob(job)
+				continue
 			}
-			lz4Reader := lz4.NewReader(file)
-			if len(offsets) > 0 {
-				// skip processed lines cause we cannot use fseek on a compressed file
-				minOffset := int64(math.MaxInt64)
-				for _, offset := range offsets {
-					if offset.Offset < minOffset {
-						minOffset = offset.Offset
-					}
-				}
-				for lastOffset+int64(readBufferSize) < minOffset {
-					n, err := lz4Reader.Read(readBuf)
-					if err == io.EOF {
-						break // End of file reached
-					}
-					lastOffset += int64(n)
-				}
+
+			// compressed files can't be seeked, so they are always re-read from the beginning;
+			// drop the tail from the previous read, it will be read again
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				logger.Fatalf("file %d:%s seek error: %s", sourceID, sourceName, err.Error())
 			}
-			reader = lz4Reader
-		} else {
+			job.tail = job.tail[:0]
+			lastOffset = 0
+		}
+
+		var reader io.Reader
+		switch job.mimeType {
+		case mimeTypeLz4:
+			reader = lz4.NewReader(file)
+		case mimeTypeGzip:
+			gzipReader, err := gzip.NewReader(file)
+			if err != nil {
+				logger.Fatalf("can't create gzip reader for %s: %s", file.Name(), err)
+			}
+			reader = gzipReader
+		case mimeTypeZstd:
+			zstdReader, err := zstd.NewReader(file)
+			if err != nil {
+				logger.Fatalf("can't create zstd reader for %s: %s", file.Name(), err)
+			}
+			reader = zstdReader
+		default:
 			reader = file
+		}
+
+		if job.isCompressed && len(offsets) > 0 {
+			// skip processed lines cause we cannot use fseek on a compressed file
+			minOffset := int64(math.MaxInt64)
+			for _, offset := range offsets {
+				if offset.Offset < minOffset {
+					minOffset = offset.Offset
+				}
+			}
+			for lastOffset+int64(readBufferSize) < minOffset {
+				n, err := reader.Read(readBuf)
+				lastOffset += int64(n)
+				if err != nil {
+					break
+				}
+			}
 		}
 
 		// append the data of the old work, this happens when the event was not completely written to the file
@@ -217,19 +243,26 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 	}
 }
 
+const (
+	mimeTypeGzip = "application/gzip"
+	mimeTypeZstd = "application/zstd"
+	mimeTypeLz4  = "application/x-lz4"
+)
+
 var customMimeTypes = map[string]string{
-	".lz4": "application/x-lz4",
+	".gz":  mimeTypeGzip,
+	".zst": mimeTypeZstd,
+	".lz4": mimeTypeLz4,
 }
 
 func getMimeType(filename string) string {
 	ext := strings.ToLower(filepath.Ext(filename))
 
-	if mimeType := mime.TypeByExtension(ext); mimeType != "" {
+	if mimeType, exists := customMimeTypes[ext]; exists {
 		return mimeType
 	}
 
-	// Try custom mapping
-	if mimeType, exists := customMimeTypes[ext]; exists {
+	if mimeType := mime.TypeByExtension(ext); mimeType != "" {
 		return mimeType
 	}
 
@@ -237,23 +270,22 @@ func getMimeType(filename string) string {
 	return "application/octet-stream"
 }
 
-func isNotFileBeingWritten(filePath string) bool {
+func isFileBeingWritten(filePath string) bool {
 	// Run the lsof command to check open file descriptors
-	cmd := exec.Command("lsof", filePath)
+	cmd := exec.Command("lsof", "-F", "a", "--", filePath)
 	output, err := cmd.Output()
 	if err != nil {
-		return false // Error running lsof
+		return false
 	}
 
-	// Check the output for write access
 	for line := range strings.SplitSeq(string(output), "\n") {
-		// Check if the line contains 'w' indicating write access
-		if strings.Contains(line, "w") {
-			return true // File is being written to
+		// aw = opened for writing, au = opened for reading and writing
+		if line == "aw" || line == "au" {
+			return true
 		}
 	}
 
-	return false // File is not being written to
+	return false
 }
 
 func (w *worker) processEOF(file *os.File, job *Job, jobProvider *jobProvider, totalOffset int64) error {
@@ -261,6 +293,8 @@ func (w *worker) processEOF(file *os.File, job *Job, jobProvider *jobProvider, t
 	if err != nil {
 		return err
 	}
+
+	job.eofReadInfo.setSize(stat.Size())
 
 	if !job.isCompressed {
 		// files truncated from time to time, after logs from file was processed.

@@ -64,6 +64,7 @@ func (w *watcher) start() {
 		}
 		w.paths.Exclude[i] = strings.Replace(w.paths.Exclude[i], basePattern, allLinksResolvedPath, 1)
 	}
+
 	w.commonPath = commonPathPrefix(w.basePaths)
 
 	w.logger.Infof(
