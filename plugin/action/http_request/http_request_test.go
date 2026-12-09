@@ -424,6 +424,88 @@ func TestDo_ResponseBodyTooLarge(t *testing.T) {
 	mu.Unlock()
 }
 
+func TestDo_ResponseBodyTooLargeTruncate(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+
+	server, addr := startTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("too large"))
+	}))
+	defer server.Close()
+	require.NoError(t, waitForServer(addr))
+
+	mu.Lock()
+	requests = 0
+	mu.Unlock()
+
+	p := makeTestPlugin(t, &Config{
+		Address:                   addr,
+		Method:                    "GET",
+		ContentType:               "application/json",
+		ResponseField:             "response",
+		SuccessCodes:              []int{200},
+		Timeout:                   cfg.Duration("5s"),
+		Retention:                 cfg.Duration("1ms"),
+		Retry:                     3,
+		MaxResponseBodySize:       "1 B",
+		MaxResponseBodySizeAction: maxResponseBodySizeActionTruncate,
+	})
+
+	event := makeEvent(t, `{"foo":"bar"}`)
+	result := p.Do(event)
+	assert.Equal(t, pipeline.ActionPass, result)
+	assert.Equal(t, "t", event.Root.Dig("response").AsString())
+
+	mu.Lock()
+	assert.Equal(t, 1, requests, "oversized response must not be retried")
+	mu.Unlock()
+}
+
+func TestDo_ResponseBodyTooLargeSkip(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+
+	server, addr := startTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("too large"))
+	}))
+	defer server.Close()
+	require.NoError(t, waitForServer(addr))
+
+	mu.Lock()
+	requests = 0
+	mu.Unlock()
+
+	p := makeTestPlugin(t, &Config{
+		Address:                   addr,
+		Method:                    "GET",
+		ContentType:               "application/json",
+		ResponseField:             "response",
+		SuccessCodes:              []int{200},
+		Timeout:                   cfg.Duration("5s"),
+		Retention:                 cfg.Duration("1ms"),
+		Retry:                     3,
+		MaxResponseBodySize:       "1 B",
+		MaxResponseBodySizeAction: maxResponseBodySizeActionSkip,
+	})
+
+	event := makeEvent(t, `{"foo":"bar"}`)
+	result := p.Do(event)
+	assert.Equal(t, pipeline.ActionPass, result)
+	assert.Nil(t, event.Root.Dig("response"))
+
+	mu.Lock()
+	assert.Equal(t, 1, requests, "oversized response must not be retried")
+	mu.Unlock()
+}
+
 func TestDo_MultipleSuccessCodes(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -457,43 +539,6 @@ func TestDo_MultipleSuccessCodes(t *testing.T) {
 			assert.Equal(t, pipeline.ActionPass, result)
 		})
 	}
-}
-
-func TestDo_EmptySuccessCodesDefaultsTo200(t *testing.T) {
-	var mu sync.Mutex
-	requests := 0
-
-	server, addr := startTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		requests++
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-	require.NoError(t, waitForServer(addr))
-
-	mu.Lock()
-	requests = 0
-	mu.Unlock()
-
-	p := makeTestPlugin(t, &Config{
-		Address:      addr,
-		Method:       "GET",
-		ContentType:  "application/json",
-		SuccessCodes: []int{200},
-		Retry:        1,
-		Timeout:      cfg.Duration("1s"),
-		Retention:    cfg.Duration("1ms"),
-	})
-	p.config.SuccessCodes = nil
-
-	event := makeEvent(t, `{}`)
-	result := p.Do(event)
-
-	assert.Equal(t, pipeline.ActionPass, result)
-	mu.Lock()
-	assert.Equal(t, 1, requests, "200 must be treated as success for an empty success_codes list")
-	mu.Unlock()
 }
 
 func TestDo_GETMethod(t *testing.T) {

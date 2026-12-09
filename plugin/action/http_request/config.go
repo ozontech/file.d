@@ -59,11 +59,18 @@ type Config struct {
 	// > @3@4@5@6
 	// >
 	// > Maximum size of the HTTP response body.
-	// > If the response body is larger, the request fails.
 	// > Format: `<number> <unit>`, for example `10 MiB` or `500 KB`.
 	// > `0 B` disables the limit.
 	MaxResponseBodySize  string `json:"max_response_body_size" default:"10 MiB" parse:"data_unit"` // *
 	MaxResponseBodySize_ uint
+
+	// > @3@4@5@6
+	// >
+	// > Behavior when the response body exceeds `max_response_body_size`:
+	// > * **`fail`** - the request is considered failed and is not retried;
+	// > * **`truncate`** - the response body is truncated to `max_response_body_size`;
+	// > * **`skip`** - the response body is ignored, the event is passed through unchanged.
+	MaxResponseBodySizeAction string `json:"max_response_body_size_action" default:"fail" options:"fail|truncate|skip"` // *
 
 	// > @3@4@5@6
 	// >
@@ -107,7 +114,8 @@ type Config struct {
 	// > @3@4@5@6
 	// >
 	// > List of HTTP status codes that are considered successful.
-	// > An empty list is treated as `[200]`.
+	// > Defaults to `[200]` when omitted. Must not be empty.
+	// > Each code must be a known HTTP status code, otherwise the config is rejected.
 	SuccessCodes []int `json:"success_codes" default:"200"` // *
 
 	// > @3@4@5@6
@@ -121,7 +129,7 @@ type Config struct {
 	// > * **`insecure`** *`bool`* - if set, the client will skip SSL/TLS verification
 	// >
 	// > `client_cert` and `client_key` must be set together.
-	TLS *cfg.TLSConfig `json:"tls"` // *
+	TLS cfg.TLSConfig `json:"tls" child:"true"` // *
 
 	// > @3@4@5@6
 	// >
@@ -158,6 +166,18 @@ func validateRetryConfig(config *Config) error {
 	}
 	if config.MaxElapsedTime_ < 0 {
 		return errors.New("'max_elapsed_time' can't be negative")
+	}
+	return nil
+}
+
+func validateSuccessCodes(codes []int) error {
+	if len(codes) == 0 {
+		return errors.New("'success_codes' must not be empty")
+	}
+	for _, code := range codes {
+		if http.StatusText(code) == "" {
+			return fmt.Errorf("'success_codes' contains unknown HTTP status code %d", code)
+		}
 	}
 	return nil
 }
