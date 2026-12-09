@@ -74,12 +74,13 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
 	p.config = config.(*Config)
 
 	for _, formatName := range p.config.SourceFormats {
 		format, err := xtime.ParseFormatName(formatName)
 		if err != nil {
+			params.Logger.Warnf("can't parse source format %q, using it as-is: %s", formatName, err.Error())
 			format = formatName
 		}
 		p.config.SourceFormats_ = append(p.config.SourceFormats_, format)
@@ -87,6 +88,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams
 
 	fallbackSourceTimeZone, err := time.LoadLocation(p.config.FallbackSourceTimeZone)
 	if err != nil {
+		params.Logger.Warnf("can't load fallback source time zone %q, falling back to UTC: %s", p.config.FallbackSourceTimeZone, err.Error())
 		fallbackSourceTimeZone = time.UTC
 	}
 
@@ -94,6 +96,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams
 
 	format, err := xtime.ParseFormatName(p.config.TargetFormat)
 	if err != nil {
+		params.Logger.Warnf("can't parse target format %q, using it as-is: %s", p.config.TargetFormat, err.Error())
 		format = p.config.TargetFormat
 	}
 
