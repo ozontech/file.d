@@ -8,10 +8,12 @@ import (
 )
 
 const (
-	regexFilterPrefix  = "re("
-	trimFilterPrefix   = "trim("
-	trimToFilterPrefix = "trim_to("
-	cutFilterPrefix    = "cut("
+	regexFilterPrefix      = "re("
+	trimFilterPrefix       = "trim("
+	trimToFilterPrefix     = "trim_to("
+	cutFilterPrefix        = "cut("
+	replaceFilterPrefix    = "replace("
+	replaceAllFilterPrefix = "replace_all("
 
 	bufInitSize = 1024
 )
@@ -63,6 +65,10 @@ func parseFilter(data string, logger *zap.Logger) (FieldFilter, int, error) {
 		return parseTrimToFilter(data, offset)
 	case strings.HasPrefix(data, cutFilterPrefix):
 		return parseCutFilter(data, offset)
+	case strings.HasPrefix(data, replaceFilterPrefix):
+		return parseReplaceFilter(data, offset, false)
+	case strings.HasPrefix(data, replaceAllFilterPrefix):
+		return parseReplaceFilter(data, offset, true)
 	}
 	return nil, -1, errInvalidFilter
 }
