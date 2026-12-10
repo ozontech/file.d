@@ -9,6 +9,7 @@ import (
 	"sync"
 	"text/template"
 
+	"github.com/Masterminds/sprig/v3"
 	"github.com/dominikbraun/graph"
 	"github.com/elliotchance/orderedmap/v2"
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -34,37 +35,9 @@ type MetaTemplate struct {
 	Source   string
 }
 
-// NewMetaTemplate creates a new TemplateWrapper with default function
+// NewMetaTemplate creates a new TemplateWrapper with sprig functions
 func NewMetaTemplate(source string) *MetaTemplate {
-	tmpl := template.Must(template.New("").Funcs(template.FuncMap{
-		"default": func(defaultValue string, value any) any {
-			if value == nil || value == "" {
-				return defaultValue
-			}
-			return value
-		},
-		"trimSuffix": func(suffix, s string) string {
-			return strings.TrimSuffix(s, suffix)
-		},
-		"trimPrefix": func(prefix, s string) string {
-			return strings.TrimPrefix(s, prefix)
-		},
-		"splitList": func(sep, s string) []string {
-			return strings.Split(s, sep)
-		},
-		"first": func(list []string) string {
-			if len(list) == 0 {
-				return ""
-			}
-			return list[0]
-		},
-		"last": func(list []string) string {
-			if len(list) == 0 {
-				return ""
-			}
-			return list[len(list)-1]
-		},
-	}).Parse(source))
+	tmpl := template.Must(template.New("").Funcs(sprig.TxtFuncMap()).Parse(source))
 	return &MetaTemplate{Template: tmpl, Source: source}
 }
 
