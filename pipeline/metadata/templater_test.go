@@ -68,6 +68,42 @@ func TestTemplaterRender(t *testing.T) {
 			},
 		},
 		{
+			name: "Default on empty string",
+			templates: cfg.MetaTemplates{
+				"topic": `{{ .topic | default "default_topic" }}`,
+			},
+			data: map[string]any{
+				"topic": "",
+			},
+			expected: map[string]any{
+				"topic": "default_topic",
+			},
+		},
+		{
+			name: "Default on missing value",
+			templates: cfg.MetaTemplates{
+				"topic": `{{ .missing | default "default_topic" }}`,
+			},
+			data: map[string]any{
+				"topic": "topic",
+			},
+			expected: map[string]any{
+				"topic": "default_topic",
+			},
+		},
+		{
+			name: "Default on nil value",
+			templates: cfg.MetaTemplates{
+				"topic": `{{ .topic | default "default_topic" }}`,
+			},
+			data: map[string]any{
+				"topic": nil,
+			},
+			expected: map[string]any{
+				"topic": "default_topic",
+			},
+		},
+		{
 			name: "Hold values",
 			templates: cfg.MetaTemplates{
 				"partition_name":      "partition_{{ .partition }}",
@@ -141,6 +177,18 @@ func TestTemplaterRender(t *testing.T) {
 			expected: map[string]any{
 				"broker_header": "kafka1:9093",
 				"broker":        "kafka1:9093",
+			},
+		},
+		{
+			name: "String pipeline functions",
+			templates: cfg.MetaTemplates{
+				"topic": `{{ .filename | trimSuffix ".lz4" | splitList "_" | last }}`,
+			},
+			data: map[string]any{
+				"filename": "logs_2024_01.lz4",
+			},
+			expected: map[string]any{
+				"topic": "01",
 			},
 		},
 		{
