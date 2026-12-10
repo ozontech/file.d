@@ -43,6 +43,27 @@ func NewMetaTemplate(source string) *MetaTemplate {
 			}
 			return value
 		},
+		"trimSuffix": func(suffix, s string) string {
+			return strings.TrimSuffix(s, suffix)
+		},
+		"trimPrefix": func(prefix, s string) string {
+			return strings.TrimPrefix(s, prefix)
+		},
+		"splitList": func(sep, s string) []string {
+			return strings.Split(s, sep)
+		},
+		"first": func(list []string) string {
+			if len(list) == 0 {
+				return ""
+			}
+			return list[0]
+		},
+		"last": func(list []string) string {
+			if len(list) == 0 {
+				return ""
+			}
+			return list[len(list)-1]
+		},
 	}).Parse(source))
 	return &MetaTemplate{Template: tmpl, Source: source}
 }
