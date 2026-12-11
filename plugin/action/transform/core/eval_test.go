@@ -111,6 +111,14 @@ func (c *mockContext) DeleteVar(name string)         { delete(c.vars, name) }
 func (c *mockContext) GetTarget() Target             { return c.target }
 func (c *mockContext) CallState() *CallState         { return &c.calls }
 
+func (*mockContext) NewArrayLiteral(size int) []Value {
+	return make([]Value, size)
+}
+
+func (*mockContext) NewObjectLiteral(size int) map[string]Value {
+	return make(map[string]Value, size)
+}
+
 func (c *mockContext) CallFunc(pos Position, name string, positional []Value, named map[string]Value) (Value, error) {
 	fn, ok := c.funcs[name]
 	if !ok {

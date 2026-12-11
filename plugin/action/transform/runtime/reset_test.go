@@ -102,6 +102,48 @@ func TestContextResetScopeRetention(t *testing.T) {
 	}
 }
 
+func TestContextLiteralBufferRetention(t *testing.T) {
+	t.Parallel()
+
+	ctx := NewContext(nil, nil)
+	marker := core.StringValue{V: "held"}
+	fill := func(size int, value core.Value) {
+		array := ctx.NewArrayLiteral(size)
+		array[size-1] = value
+		ctx.NewObjectLiteral(size)["field"] = value
+	}
+
+	fill(maxRetainedLiteralSize+1, marker)
+	require.Empty(t, ctx.arrays)
+	require.Empty(t, ctx.objects)
+	for range maxRetainedLiteralsPerKind {
+		fill(maxRetainedLiteralSize, marker)
+	}
+	fill(1, core.StringValue{V: "overflow"})
+	require.Len(t, ctx.arrays, maxRetainedLiteralsPerKind)
+	require.Len(t, ctx.objects, maxRetainedLiteralsPerKind)
+	for i := range maxRetainedLiteralsPerKind {
+		require.Nil(t, ctx.arrays[i][0])
+		require.Equal(t, marker, ctx.arrays[i][maxRetainedLiteralSize-1])
+		require.Equal(t, marker, ctx.objects[i]["field"])
+	}
+
+	ctx.Reset()
+	require.Zero(t, ctx.usedArrays)
+	require.Zero(t, ctx.usedObjects)
+	for i := range maxRetainedLiteralsPerKind {
+		slot := &ctx.arrays[i][0]
+		object := ctx.objects[i]
+		require.Nil(t, ctx.arrays[i][maxRetainedLiteralSize-1])
+		require.Empty(t, object)
+		small := ctx.NewArrayLiteral(1)
+		require.Same(t, slot, &small[0])
+		require.Equal(t, 1, cap(small))
+		ctx.NewObjectLiteral(1)["next"] = marker
+		require.Equal(t, marker, object["next"])
+	}
+}
+
 func TestRootTargetResetLazyMetadataReuse(t *testing.T) {
 	t.Parallel()
 

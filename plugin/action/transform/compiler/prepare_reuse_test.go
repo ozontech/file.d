@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func runCallsWithContext(t *testing.T, exprs []core.Expr, ctx *runtime.Context, target *runtime.RootTarget, input string) (core.Value, *insaneJSON.Root, error) {
+func runCallsWithContext(t *testing.T, exprs []core.Expr, ctx *runtime.Context, target *runtime.RootTarget, input string) (*insaneJSON.Root, error) {
 	t.Helper()
 
 	root, err := insaneJSON.DecodeString(input)
@@ -23,17 +23,15 @@ func runCallsWithContext(t *testing.T, exprs []core.Expr, ctx *runtime.Context, 
 	defer target.Reset()
 	defer ctx.Reset()
 
-	var value core.Value = core.NullValue{}
 	for _, expr := range exprs {
-		value, err = expr.Eval(ctx)
-		if err != nil {
-			break
+		if _, err := expr.Eval(ctx); err != nil {
+			return root, err
 		}
 	}
-	return value, root, err
+	return root, nil
 }
 
-func TestCallFramesReusePreservesResults(t *testing.T) {
+func TestCallFramesReusePreservesEvents(t *testing.T) {
 	t.Parallel()
 
 	const source = `
@@ -46,8 +44,7 @@ func TestCallFramesReusePreservesResults(t *testing.T) {
 		tail = slice(.value, 1, end: 3)
 		full = slice(.value, 1)
 		nested = join([first, upcase(between(.value, "-", "!"))], ":")
-		.out = [first, %first, groups, all, fallback, unchanged, tail, full, nested];
-		[fallback, groups]
+		.out = [first, %first, groups, all, fallback, unchanged, tail, full, nested]
 	`
 
 	type testCase struct {
@@ -69,22 +66,16 @@ func TestCallFramesReusePreservesResults(t *testing.T) {
 	type eventCase struct {
 		input     string
 		wantEvent string
-		first     string
-		group     string
 	}
 
 	events := []eventCase{
 		{
 			input:     `{"value":"alpha-beta!"}`,
 			wantEvent: `{"value":"alpha-beta!","out":["ALPHA","ALPHA",["alpha"],["alpha-","beta!"],{"saved":"ALPHA"},"alpha-beta!","lp","lpha-beta!","ALPHA:BETA"]}`,
-			first:     "ALPHA",
-			group:     "alpha",
 		},
 		{
 			input:     `{"value":"gamma-delta!"}`,
 			wantEvent: `{"value":"gamma-delta!","out":["GAMMA","GAMMA",["gamma"],["gamma-","delta!"],{"saved":"GAMMA"},"gamma-delta!","am","amma-delta!","GAMMA:DELTA"]}`,
-			first:     "GAMMA",
-			group:     "gamma",
 		},
 	}
 
@@ -95,25 +86,18 @@ func TestCallFramesReusePreservesResults(t *testing.T) {
 			exprs := compileCalls(t, source, tc.prepared)
 			target := runtime.NewRootTarget(nil, "", nil)
 			ctx := runtime.NewContext(target, stdlib.GetRegistry())
-			var results []core.Value
 			var roots []*insaneJSON.Root
 			for range 2 {
 				for _, event := range events {
-					value, root, err := runCallsWithContext(t, exprs, ctx, target, event.input)
+					root, err := runCallsWithContext(t, exprs, ctx, target, event.input)
 					require.NoError(t, err)
-					results = append(results, value)
 					roots = append(roots, root)
 				}
 			}
 
-			for i, result := range results {
+			for i, root := range roots {
 				event := events[i%len(events)]
-				want := core.ArrayValue{V: []core.Value{
-					core.ObjectValue{V: map[string]core.Value{"saved": core.StringValue{V: event.first}}},
-					core.ArrayValue{V: []core.Value{core.StringValue{V: event.group}}},
-				}}
-				require.Equal(t, want, result, "returned collections must survive later calls and resets")
-				require.JSONEq(t, event.wantEvent, roots[i].EncodeToString())
+				require.JSONEq(t, event.wantEvent, root.EncodeToString())
 			}
 		})
 	}
@@ -159,11 +143,10 @@ func TestCallFramesReuseAfterErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			generalValue, generalRoot, generalErr := runCallsWithContext(t, general, generalContext, generalTarget, tc.input)
-			preparedValue, preparedRoot, preparedErr := runCallsWithContext(t, prepared, preparedContext, preparedTarget, tc.input)
+			generalRoot, generalErr := runCallsWithContext(t, general, generalContext, generalTarget, tc.input)
+			preparedRoot, preparedErr := runCallsWithContext(t, prepared, preparedContext, preparedTarget, tc.input)
 			require.ErrorContains(t, generalErr, tc.wantErr)
 			require.EqualError(t, preparedErr, generalErr.Error())
-			require.Equal(t, generalValue, preparedValue)
 			require.JSONEq(t, generalRoot.EncodeToString(), preparedRoot.EncodeToString())
 			require.Equal(t, "ALPHA", generalRoot.Dig("saved").AsString())
 			require.Nil(t, generalRoot.Dig("out"))
@@ -171,12 +154,10 @@ func TestCallFramesReuseAfterErrors(t *testing.T) {
 
 			const input = `{"value":"gamma-delta!","limit":2,"divisor":1,"group":1}`
 			const want = `{"value":"gamma-delta!","limit":2,"divisor":1,"group":1,"saved":"GAMMA","out":"gamma:delta"}`
-			generalValue, nextGeneral, generalErr := runCallsWithContext(t, general, generalContext, generalTarget, input)
-			preparedValue, nextPrepared, preparedErr := runCallsWithContext(t, prepared, preparedContext, preparedTarget, input)
+			nextGeneral, generalErr := runCallsWithContext(t, general, generalContext, generalTarget, input)
+			nextPrepared, preparedErr := runCallsWithContext(t, prepared, preparedContext, preparedTarget, input)
 			require.NoError(t, generalErr)
 			require.NoError(t, preparedErr)
-			require.Equal(t, core.StringValue{V: "gamma:delta"}, generalValue)
-			require.Equal(t, generalValue, preparedValue)
 			require.JSONEq(t, want, nextGeneral.EncodeToString())
 			require.JSONEq(t, want, nextPrepared.EncodeToString())
 			require.JSONEq(t, failedEvent, generalRoot.EncodeToString())
@@ -228,7 +209,7 @@ func TestCallFramesSharedProgramIndependentContexts(t *testing.T) {
 					var outputs []string
 					for event := range 12 {
 						input := fmt.Sprintf(`{"value":"worker%d-event%d-tail"}`, worker, event)
-						_, root, err := runCallsWithContext(t, exprs, ctx, target, input)
+						root, err := runCallsWithContext(t, exprs, ctx, target, input)
 						require.NoError(t, err)
 						want := fmt.Sprintf(`{"value":"worker%[1]d-event%[2]d-tail","first":["%[1]d"],"out":"WORKER%[1]d-EVENT%[2]d/%[1]d:%[2]d/w"}`, worker, event)
 						require.JSONEq(t, want, root.EncodeToString())

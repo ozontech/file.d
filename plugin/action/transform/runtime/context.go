@@ -7,19 +7,29 @@ import (
 	"github.com/ozontech/file.d/plugin/action/transform/stdlib"
 )
 
-// Bound the storage retained after an event with many local variables.
-const maxRetainedScopeEntries = 64
+const (
+	maxRetainedScopeEntries = 64
+	// A loop can evaluate many literals. Bound both their count and their size.
+	maxRetainedLiteralsPerKind = 16
+	maxRetainedLiteralSize     = 64
+)
 
 // Context carries all runtime state available during expression evaluation.
 //
-// A Context is passed through every Eval call and must not be used concurrently.
-// Reset prepares it for another run with the same target and registry.
+// Each execution has its own context. Dynamic array and object literals
+// belong to that execution and may be used until Reset.
 type Context struct {
 	target        core.Target
 	registry      *stdlib.Registry
 	scope         map[string]core.Value
 	scopePeakSize int
 	calls         core.CallState
+
+	// Each evaluation, including each loop iteration, gets its own slot.
+	arrays      [][]core.Value
+	objects     []map[string]core.Value
+	usedArrays  int
+	usedObjects int
 }
 
 func NewContext(target core.Target, registry *stdlib.Registry) *Context {
@@ -29,9 +39,8 @@ func NewContext(target core.Target, registry *stdlib.Registry) *Context {
 	}
 }
 
-// Reset releases event-local values while retaining a small scope and bounded
-// argument storage for reuse. No call may be active during Reset.
-// Values can reference constants or returned results, so cleanup is shallow.
+// Reset ends the current execution and makes its buffers available to the next.
+// Only context-owned containers are cleared. No call may be active during Reset.
 func (c *Context) Reset() {
 	clear(c.scope)
 	if c.scopePeakSize > maxRetainedScopeEntries {
@@ -39,12 +48,51 @@ func (c *Context) Reset() {
 	}
 	c.scopePeakSize = 0
 	c.calls.Reset()
+	for _, values := range c.arrays[:c.usedArrays] {
+		clear(values)
+	}
+	for _, fields := range c.objects[:c.usedObjects] {
+		clear(fields)
+	}
+	c.usedArrays = 0
+	c.usedObjects = 0
 }
 
 // CallState provides invocation storage owned by this execution, not the shared
 // program or registry. The Context must not be reset during an active call.
 func (c *Context) CallState() *core.CallState {
 	return &c.calls
+}
+
+// NewArrayLiteral provides a slice of the requested length for one evaluation.
+func (c *Context) NewArrayLiteral(size int) []core.Value {
+	if size == 0 || size > maxRetainedLiteralSize || c.usedArrays == maxRetainedLiteralsPerKind {
+		return make([]core.Value, size)
+	}
+	i := c.usedArrays
+	c.usedArrays++
+	if i == len(c.arrays) {
+		c.arrays = append(c.arrays, nil)
+	}
+	if cap(c.arrays[i]) < size {
+		c.arrays[i] = make([]core.Value, size)
+	}
+	c.arrays[i] = c.arrays[i][:size]
+	// Keep spare capacity private to the slot if the caller appends.
+	return c.arrays[i][:size:size]
+}
+
+// NewObjectLiteral provides an empty map for one evaluation.
+func (c *Context) NewObjectLiteral(size int) map[string]core.Value {
+	if size > maxRetainedLiteralSize || c.usedObjects == maxRetainedLiteralsPerKind {
+		return make(map[string]core.Value, size)
+	}
+	i := c.usedObjects
+	c.usedObjects++
+	if i == len(c.objects) {
+		c.objects = append(c.objects, make(map[string]core.Value, size))
+	}
+	return c.objects[i]
 }
 
 func (c *Context) GetVar(name string) (core.Value, bool) {

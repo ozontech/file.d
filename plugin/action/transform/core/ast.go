@@ -16,6 +16,10 @@ type EvalContext interface {
 	CallFunc(pos Position, name string, positional []Value, named map[string]Value) (Value, error)
 	// CallState returns the non-nil state owned by this execution.
 	CallState() *CallState
+	// Each literal evaluation gets a distinct container until the context is reset.
+	// Arrays have the requested length. Objects start empty.
+	NewArrayLiteral(size int) []Value
+	NewObjectLiteral(size int) map[string]Value
 }
 
 type Position interface {

@@ -118,7 +118,7 @@ func (e *PathExpr) ResolvePath(ctx EvalContext) (Path, error) {
 }
 
 func (e *ArrayExpr) Eval(ctx EvalContext) (Value, error) {
-	elements := make([]Value, len(e.Elements))
+	elements := ctx.NewArrayLiteral(len(e.Elements))
 	for i, el := range e.Elements {
 		val, err := el.Eval(ctx)
 		if err != nil {
@@ -130,15 +130,15 @@ func (e *ArrayExpr) Eval(ctx EvalContext) (Value, error) {
 }
 
 func (e *ObjectExpr) Eval(ctx EvalContext) (Value, error) {
-	result := make(map[string]Value, len(e.Pairs))
+	fields := ctx.NewObjectLiteral(len(e.Pairs))
 	for _, kv := range e.Pairs {
 		val, err := kv.Value.Eval(ctx)
 		if err != nil {
 			return NullValue{}, err
 		}
-		result[kv.Key] = val
+		fields[kv.Key] = val
 	}
-	return ObjectValue{V: result}, nil
+	return ObjectValue{V: fields}, nil
 }
 
 func (e *UnaryExpr) Eval(ctx EvalContext) (Value, error) {

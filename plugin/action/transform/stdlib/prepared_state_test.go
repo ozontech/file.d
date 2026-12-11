@@ -16,6 +16,33 @@ type preparedStateContext struct {
 
 func (c *preparedStateContext) CallState() *core.CallState { return &c.state }
 
+func (*preparedStateContext) NewArrayLiteral(size int) []core.Value {
+	return make([]core.Value, size)
+}
+
+func (*preparedStateContext) NewObjectLiteral(size int) map[string]core.Value {
+	return make(map[string]core.Value, size)
+}
+
+func TestPreparedLookupWithLiteralTable(t *testing.T) {
+	t.Parallel()
+
+	fn, err := compile(lookup{})
+	require.NoError(t, err)
+	items := &core.ArrayExpr{Elements: []core.Expr{&core.IntLit{Value: 1}}}
+	table := &core.ObjectExpr{Pairs: []core.KVPair{{
+		Key:   "items",
+		Value: items,
+	}}}
+	args := []core.Argument{
+		{Value: &core.StringLit{Value: "items"}},
+		{Value: table},
+	}
+	got, err := preparedTestCall(t, fn, args)
+	require.NoError(t, err)
+	require.Equal(t, core.ArrayValue{V: []core.Value{core.IntegerValue{V: 1}}}, got)
+}
+
 type preparedIndexedProbe struct {
 	params []Parameter
 	calls  []string

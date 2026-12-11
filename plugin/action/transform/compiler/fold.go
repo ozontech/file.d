@@ -7,9 +7,7 @@ import (
 // Constant folding computes the value of constant sub-expressions once, at
 // startup, and stores it in a core.ConstExpr that replaces them in the AST.
 //
-// It exists so that data prepared for a function - a lookup table written as an
-// object literal, most of all - is built a single time instead of on every
-// event: core.ObjectExpr.Eval allocates a fresh map on every evaluation.
+// A common example is the object literal passed to lookup as its table.
 //
 // Folding runs inside the validation walk (see validateExpr) rather than in a
 // pass of its own, because that walk already visits every node and already

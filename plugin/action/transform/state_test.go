@@ -41,6 +41,10 @@ func TestPluginStateIsolationAfterReturn(t *testing.T) {
 			`,
 		},
 		{
+			name:   "error in partially filled literals",
+			ending: `.failed = {value: .value, items: [.value, 1 / 0]}`,
+		},
+		{
 			name: "out of bounds array write",
 			ending: `
 				items = [10, 20]
@@ -65,6 +69,8 @@ func TestPluginStateIsolationAfterReturn(t *testing.T) {
 				if .seed {
 					local = {"text": trim(.value, " "), "items": [.value]};
 					%%local = trim(.value, " ")
+				}
+				if local != null {
 					for index, item in [.value] {
 						.out = local
 						.meta = %%local
@@ -79,12 +85,22 @@ func TestPluginStateIsolationAfterReturn(t *testing.T) {
 			`, tt.ending)
 			p := newStateTestPlugin(t, t.Name(), source)
 			state := p.state.Load()
+			var firstFields map[string]core.Value
+			var firstItems []core.Value
+			wrapStateTestExpr(p, 1, func(ctx core.EvalContext) {
+				if firstItems == nil {
+					firstFields, firstItems = stateTestLocalLiteral(t, ctx)
+				}
+			})
 			first := newStateTestEvent(t, `{"seed":true,"value":" first "}`, "first.log")
 			second := newStateTestEvent(t, `{}`, "second.log")
 			third := newStateTestEvent(t, `{"seed":true,"value":" third "}`, "third.log")
 
 			require.Equal(t, pipeline.ActionPass, p.Do(first))
 			require.Same(t, state, p.state.Load(), "sequential calls must reuse their state")
+			require.Empty(t, firstFields)
+			require.Len(t, firstItems, 1)
+			require.Nil(t, firstItems[0])
 			requireStateTestReleased(t, p)
 			require.Equal(t, pipeline.ActionPass, p.Do(second))
 			require.Equal(t, pipeline.ActionPass, p.Do(third))
@@ -185,12 +201,22 @@ func TestPluginStateConcurrentCalls(t *testing.T) {
 func TestPluginStateReentrantCall(t *testing.T) {
 	t.Parallel()
 
-	p := newStateTestPlugin(t, t.Name(), stateTestOverlapSource)
+	p := newStateTestPlugin(t, t.Name(), `
+		arrays = [null, null]
+		objects = [null, null]
+		for i, _ in arrays {
+			arrays[i] = [i]
+			objects[i] = {n: i}
+		}
+		local = .value;
+		%local = trim(.value, " ")
+		.out = {arrays: arrays, objects: objects, value: upcase(local), meta: %local}
+	`)
 	outer := newStateTestEvent(t, `{"value":"outer"}`, "outer.log")
 	inner := newStateTestEvent(t, `{"value":"inner"}`, "inner.log")
 	var outerContext, innerContext core.EvalContext
 	var innerResult pipeline.ActionResult
-	wrapStateTestExpr(p, 2, func(ctx core.EvalContext) {
+	wrapStateTestExpr(p, len(p.program.expressions)-1, func(ctx core.EvalContext) {
 		target := ctx.GetTarget().(*runtime.RootTarget)
 		if target.SourceName == "outer.log" {
 			outerContext = ctx
@@ -205,9 +231,47 @@ func TestPluginStateReentrantCall(t *testing.T) {
 	require.NotNil(t, outerContext)
 	require.NotNil(t, innerContext)
 	require.NotSame(t, outerContext, innerContext)
-	require.JSONEq(t, `{"value":"outer","out":"OUTER","meta":"outer"}`, outer.Root.EncodeToString())
-	require.JSONEq(t, `{"value":"inner","out":"INNER","meta":"inner"}`, inner.Root.EncodeToString())
+	require.JSONEq(t, `{
+		"value":"outer",
+		"out":{"arrays":[[0],[1]],"objects":[{"n":0},{"n":1}],"value":"OUTER","meta":"outer"}
+	}`, outer.Root.EncodeToString())
+	require.JSONEq(t, `{
+		"value":"inner",
+		"out":{"arrays":[[0],[1]],"objects":[{"n":0},{"n":1}],"value":"INNER","meta":"inner"}
+	}`, inner.Root.EncodeToString())
 	requireStateTestReleased(t, p)
+}
+
+func TestPluginDoReusesLiteralBuffers(t *testing.T) {
+	t.Parallel()
+
+	p := newStateTestPlugin(t, t.Name(), `
+		n = .value + 0
+		local = {n: n, items: [n]}
+		.out = local
+	`)
+	first := newStateTestEvent(t, `{"value":1}`, "first.log")
+	second := newStateTestEvent(t, `{"value":2}`, "second.log")
+
+	var firstObject map[string]core.Value
+	var firstArray []core.Value
+	wrapStateTestExpr(p, 2, func(ctx core.EvalContext) {
+		if firstArray == nil {
+			firstObject, firstArray = stateTestLocalLiteral(t, ctx)
+			return
+		}
+		// The second evaluation must have populated the first event's containers.
+		want := core.IntegerValue{V: 2}
+		require.Equal(t, want, firstArray[0])
+		require.Equal(t, want, firstObject["n"])
+	})
+	require.Equal(t, pipeline.ActionPass, p.Do(first))
+	require.Len(t, firstArray, 1)
+	require.Nil(t, firstArray[0])
+	require.Empty(t, firstObject)
+	require.Equal(t, pipeline.ActionPass, p.Do(second))
+	require.JSONEq(t, `{"value":1,"out":{"n":1,"items":[1]}}`, first.Root.EncodeToString())
+	require.JSONEq(t, `{"value":2,"out":{"n":2,"items":[2]}}`, second.Root.EncodeToString())
 }
 
 func TestPluginStatePreviousOutputDuringReuse(t *testing.T) {
@@ -262,7 +326,7 @@ func TestPluginStateCleanupAfterPanic(t *testing.T) {
 
 	p := newStateTestPlugin(t, t.Name(), `
 		if .seed {
-			local = .value;
+			local = {items: [.value]};
 			%local = trim(.value, " ")
 		}
 		.out = local
@@ -270,8 +334,11 @@ func TestPluginStateCleanupAfterPanic(t *testing.T) {
 	`)
 	state := p.state.Load()
 	panicNext := true
-	wrapStateTestExpr(p, 1, func(core.EvalContext) {
+	var fields map[string]core.Value
+	var items []core.Value
+	wrapStateTestExpr(p, 1, func(ctx core.EvalContext) {
 		if panicNext {
+			fields, items = stateTestLocalLiteral(t, ctx)
 			panicNext = false
 			panic("evaluation panic")
 		}
@@ -281,6 +348,9 @@ func TestPluginStateCleanupAfterPanic(t *testing.T) {
 
 	require.PanicsWithValue(t, "evaluation panic", func() { p.Do(first) })
 	require.Same(t, state, p.state.Load())
+	require.Empty(t, fields)
+	require.Len(t, items, 1)
+	require.Nil(t, items[0])
 	requireStateTestReleased(t, p)
 	require.Equal(t, pipeline.ActionPass, p.Do(second))
 	require.JSONEq(t, `{"out":null,"meta":null}`, second.Root.EncodeToString())
@@ -1005,6 +1075,14 @@ func requireStateTestReleased(t *testing.T, p *Plugin) {
 	require.NotNil(t, state)
 	require.Nil(t, state.target.Root)
 	require.Empty(t, state.target.SourceName)
+}
+
+func stateTestLocalLiteral(t *testing.T, ctx core.EvalContext) (map[string]core.Value, []core.Value) {
+	t.Helper()
+	value, ok := ctx.GetVar("local")
+	require.True(t, ok)
+	fields := value.(core.ObjectValue).V
+	return fields, fields["items"].(core.ArrayValue).V
 }
 
 const stateJoinTestSource = `
