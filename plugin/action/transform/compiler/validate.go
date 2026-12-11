@@ -20,17 +20,18 @@ func ValidateCalls(exprs []core.Expr, registry *stdlib.Registry) error {
 	return (&validator{registry: registry}).validateAll(exprs)
 }
 
-// Prepare validates and folds a program, then binds supported calls to registry.
+// Prepare validates and folds a program, precomputes static paths, and binds
+// supported calls to registry.
 // Run it once before publishing the AST; expressions must not change afterward.
 // Use ValidateCalls on a separate AST when calls should use the current context's
 // registry instead, through CallFunc for values and CallPlanner for paths.
 func Prepare(exprs []core.Expr, registry *stdlib.Registry) error {
-	return (&validator{registry: registry, prepareCalls: true}).validateAll(exprs)
+	return (&validator{registry: registry, prepare: true}).validateAll(exprs)
 }
 
 type validator struct {
-	registry     *stdlib.Registry
-	prepareCalls bool
+	registry *stdlib.Registry
+	prepare  bool
 }
 
 func (v *validator) validateAll(exprs []core.Expr) error {
@@ -62,7 +63,7 @@ func (v *validator) validateExpr(expr core.Expr) error {
 		for i := range e.Args {
 			e.Args[i].Value = tryFold(e.Args[i].Value)
 		}
-		if v.prepareCalls {
+		if v.prepare {
 			e.Plan = fn.PrepareCall(e.Args)
 		}
 	case *core.BinaryExpr:
@@ -118,14 +119,11 @@ func (v *validator) validateExpr(expr core.Expr) error {
 				}
 			}
 		}
-	case *core.DelExpr:
-		for _, seg := range e.Target.Segments {
-			if seg.IsIndex() {
-				if err := v.validateExpr(seg.Index); err != nil {
-					return err
-				}
-			}
+		if v.prepare {
+			e.StaticSegments = staticPathSegments(e.Segments)
 		}
+	case *core.DelExpr:
+		return v.validateExpr(e.Target)
 	case *core.ForExpr:
 		if err := v.validateExpr(e.Iter); err != nil {
 			return err
@@ -154,4 +152,32 @@ func (v *validator) validateExpr(expr core.Expr) error {
 	}
 
 	return nil
+}
+
+// A dynamic index or an invalid key leaves the whole path to ResolvePath,
+// which preserves the order of evaluation and reports errors at runtime.
+func staticPathSegments(segments []core.PathSegment) []core.Segment {
+	resolved := make([]core.Segment, len(segments))
+	for i, segment := range segments {
+		if segment.IsField() {
+			resolved[i] = core.FieldSeg(segment.Field)
+			continue
+		}
+		value, ok := foldConst(segment.Index)
+		if !ok {
+			return nil
+		}
+		switch index := value.(type) {
+		case core.IntegerValue:
+			resolved[i] = core.IndexSeg(int(index.V))
+		case core.StringValue:
+			if index.V == "" {
+				return nil
+			}
+			resolved[i] = core.FieldSeg(index.V)
+		default:
+			return nil
+		}
+	}
+	return resolved
 }

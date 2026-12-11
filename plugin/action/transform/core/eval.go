@@ -80,6 +80,9 @@ func (e *PathExpr) Eval(ctx EvalContext) (Value, error) {
 //   - ["key"]          -> FieldSeg("key")   - string key becomes a named field
 //   - [.dynamic_idx]   -> IndexSeg(n)       - expression evaluated at runtime
 func (e *PathExpr) ResolvePath(ctx EvalContext) (Path, error) {
+	if e.StaticSegments != nil {
+		return Path{Root: e.Root, Segments: e.StaticSegments}, nil
+	}
 	segs := make([]Segment, 0, len(e.Segments))
 
 	for _, s := range e.Segments {

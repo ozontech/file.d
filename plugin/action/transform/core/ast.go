@@ -95,6 +95,10 @@ type PathExpr struct {
 	Node
 	Root     PathRoot
 	Segments []PathSegment
+
+	// StaticSegments holds the read-only runtime segments of a prepared path.
+	// A nil slice means the segments must be resolved at evaluation time.
+	StaticSegments []Segment
 }
 
 type ArrayExpr struct {

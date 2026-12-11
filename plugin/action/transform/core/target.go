@@ -22,6 +22,8 @@ func (s Segment) IsIndex() bool { return s.Field == "" }
 
 // Path is a fully-resolved runtime path produced by the interpreter
 // after evaluating any dynamic index expressions inside PathExpr.
+// Its segments may be shared by concurrent evaluations. Callers that need
+// to modify them must copy the slice first.
 type Path struct {
 	Root     PathRoot  // EventRoot (.field) or MetadataRoot (%field)
 	Segments []Segment // empty == event root or metadata root
