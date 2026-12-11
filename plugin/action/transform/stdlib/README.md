@@ -9,14 +9,14 @@ function must not require a name-specific parser or compiler branch.
 | Interface | Implementation | Examples |
 | --- | --- | --- |
 | `Function` | Receives evaluated values; uses the existing `CallPlan` | `trim`, `lookup`, `to_string` |
-| `SpecializedFunction` | Prepares a dedicated `core.CallExecutor` from validated arguments | `exists`, `rename` |
+| `PreparedFunction` | Builds its own `core.CallExecutor` from validated argument expressions | `exists`, `rename` |
 
 Both interfaces supply `Name()` and `Params()`. A registered implementation
 provides exactly one of them. Ordinary functions keep `Call`, `CallIndexed`,
 and optional `CallIndexedWithState`; their argument storage is unchanged.
 
-Use a specialized executor when an operation needs expressions such as event
-paths. It implements `EvalCall`, without becoming a new AST node. For example,
+Implement `PreparedFunction` when an operation needs expressions such as event
+paths. Its executor implements `EvalCall`. For example,
 `existsCall` resolves its one path and calls the current target's `Exists`;
 `renameCall` resolves two paths and a bool and calls `Rename`. They use local
 variables, with no mixed argument array or additional call-state storage.
@@ -48,18 +48,19 @@ variables, with no mixed argument array or additional call-state storage.
   ownership/copying rules. New target capabilities need matching `RootTarget`
   and `MapTarget` implementations.
 
-Unprepared specialized calls use `runtime.Context.PlanCall`: it validates against
-that context's registry and creates an ephemeral executor without modifying the
-shared AST. Ordinary unprepared calls continue through `EvalContext.CallFunc`.
-Custom contexts supporting unprepared specialized calls implement
-`core.CallPlanner`. `CompiledFunc.Call` and `Resolve` reject specialized functions;
-Go callers can use a prepared expression or the target operation directly.
+When a `PreparedFunction` call has no attached executor, `runtime.Context.PlanCall`
+validates its arguments against the current registry and builds an executor for
+that evaluation. Ordinary unprepared calls go through `EvalContext.CallFunc`.
+Custom contexts can implement `core.CallPlanner` to support `PreparedFunction`
+calls without an attached executor. `CompiledFunc.Call` and `Resolve` accept only
+value functions. Go callers can use a prepared expression or the target operation
+directly for field operations.
 
 ## Tests
 
 Add coverage to `TestRegisteredFunctionsPrepareCalls` or
-`TestRegisteredSpecializedFunctionsPrepareCalls`; together they cover the entire
-registry. Check results, defaults, invalid arguments, evaluation order and nested
+`TestRegisteredPreparedFunctions`. Together they cover the entire registry.
+Check results, defaults, invalid arguments, evaluation order and nested
 calls. Event operations also need both targets, prepared/unprepared execution,
 mutation failures, retained results and parallel execution of a shared program.
-Compare relevant `Plugin.Do` benchmarks before accepting a specialization.
+Compare relevant `Plugin.Do` benchmarks when changing how a call executes.

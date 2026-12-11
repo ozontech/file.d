@@ -1,8 +1,11 @@
 package transform
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -276,6 +279,670 @@ func TestPluginStateCleanupAfterPanic(t *testing.T) {
 	requireStateTestReleased(t, p)
 }
 
+func TestPluginCompositeOutputDuringConcurrentReuse(t *testing.T) {
+	t.Parallel()
+
+	p := newStateTestPlugin(t, t.Name(), `
+		.copy = {label: .value, items: [.value, "<&>"]}
+		.raw_copy = .raw
+		.again = .copy
+		del .again
+	`)
+	previous := newStateTestEvent(t, `{"value":"previous","raw":1.50}`, "previous.log")
+	require.Equal(t, pipeline.ActionPass, p.Do(previous))
+	wantPrevious := previous.Root.EncodeToString()
+	require.JSONEq(t, `{"value":"previous","raw":1.50,"copy":{"label":"previous","items":["previous","<&>"]},"raw_copy":1.50}`, wantPrevious)
+
+	type testCase struct {
+		name  string
+		input string
+		want  string
+	}
+	tests := []testCase{
+		{
+			name:  "first",
+			input: `{"value":"first","raw":1e3}`,
+			want:  `{"value":"first","raw":1e3,"copy":{"label":"first","items":["first","<&>"]},"raw_copy":1e3}`,
+		},
+		{
+			name:  "second",
+			input: `{"value":"second","raw":-0}`,
+			want:  `{"value":"second","raw":-0,"copy":{"label":"second","items":["second","<&>"]},"raw_copy":-0}`,
+		},
+	}
+	events := make([]*pipeline.Event, len(tests))
+	for i, tc := range tests {
+		events[i] = newStateTestEvent(t, tc.input, tc.name)
+	}
+	entered := make(chan core.EvalContext, len(events))
+	release := make(chan struct{})
+	wrapStateTestExpr(p, 1, func(ctx core.EvalContext) {
+		entered <- ctx
+		<-release
+	})
+	results := make(chan pipeline.ActionResult, len(events))
+	for _, event := range events {
+		go func() { results <- p.Do(event) }()
+	}
+
+	// Both executions have already serialized one composite and still own
+	// their workspaces. The previous output must survive further writes/reset.
+	contexts := make([]core.EvalContext, 0, len(events))
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range events {
+		select {
+		case ctx := <-entered:
+			contexts = append(contexts, ctx)
+		case <-results:
+			close(release)
+			for range len(events) - 1 {
+				<-results
+			}
+			t.Fatal("execution returned before the composite overlap check")
+		case <-timer.C:
+			close(release)
+			for range events {
+				<-results
+			}
+			t.Fatal("executions did not reach the composite overlap check")
+		}
+	}
+	close(release)
+	var changed bool
+	for range 100 {
+		if previous.Root.EncodeToString() != wantPrevious {
+			changed = true
+		}
+	}
+	actions := make([]pipeline.ActionResult, len(events))
+	for i := range actions {
+		actions[i] = <-results
+	}
+	require.NotSame(t, contexts[0], contexts[1])
+	require.False(t, changed, "previous output must own its serialized data")
+	for i, action := range actions {
+		require.Equal(t, pipeline.ActionPass, action)
+		require.JSONEq(t, tests[i].want, events[i].Root.EncodeToString())
+		require.Equal(t, events[i].Root.Dig("raw").AsString(), events[i].Root.Dig("raw_copy").AsString())
+	}
+	require.Equal(t, wantPrevious, previous.Root.EncodeToString())
+	requireStateTestReleased(t, p)
+}
+
+func TestPluginFieldOperationsConcurrentEvents(t *testing.T) {
+	t.Parallel()
+
+	p := newStateTestPlugin(t, t.Name(), `
+		.present = exists(.source)
+		.saved = .source
+		.moved = rename(.source, .destination)
+		if .fail {
+			rename(.destination, .destination.child)
+		}
+		.destination.value = "updated"
+		.finished = true
+	`)
+	for worker := range 8 {
+		t.Run(fmt.Sprintf("worker_%d", worker), func(t *testing.T) {
+			t.Parallel()
+
+			// Retain previous events while subsequent calls reuse execution state.
+			events := make([]*pipeline.Event, 0, 24)
+			for i := range 24 {
+				input := fmt.Sprintf(`{"source":{"value":"%d/%d"},"fail":%t}`, worker, i, i%2 == 0)
+				event := newStateTestEvent(t, input, "fields.log")
+				require.Equal(t, pipeline.ActionPass, p.Do(event))
+				events = append(events, event)
+			}
+			for i, event := range events {
+				value := fmt.Sprintf("%d/%d", worker, i)
+				destination := value
+				finished := ""
+				if i%2 != 0 {
+					destination = "updated"
+					finished = `,"finished":true`
+				}
+				want := fmt.Sprintf(`{"saved":{"value":%q},"destination":{"value":%q},"present":true,"moved":true,"fail":%t%s}`,
+					value, destination, i%2 == 0, finished)
+				require.JSONEq(t, want, event.Root.EncodeToString())
+			}
+		})
+	}
+}
+
+func TestPluginJoinResultsSurviveReuse(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name     string
+		ending   string
+		finished bool
+	}
+	tests := []testCase{
+		{
+			name:     "success",
+			ending:   `.finished = true`,
+			finished: true,
+		},
+		{
+			name: "error",
+			ending: `
+				.failed = join(["prefix", 7], ",")
+				.finished = true
+			`,
+		},
+		{
+			name: "abort",
+			ending: `
+				abort
+				.finished = true
+			`,
+		},
+	}
+	largeParts := make([]string, 4096)
+	for i := range largeParts {
+		largeParts[i] = fmt.Sprintf("large-%d", i)
+	}
+	inputs := []stateJoinTestInput{
+		{
+			Parts:     largeParts,
+			Tail:      []string{"large", "tail"},
+			Separator: "/",
+		},
+		{
+			Parts:     []string{"small", "value"},
+			Tail:      []string{"small", "tail"},
+			Separator: ":",
+		},
+		{
+			Parts:     []string{"singleton"},
+			Tail:      []string{"last"},
+			Separator: "unused",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newStateTestPlugin(t, t.Name(), stateJoinTestSource+tt.ending)
+			state := p.state.Load()
+			events := make([]*pipeline.Event, len(inputs))
+			for i, input := range inputs {
+				events[i] = newStateJoinTestEvent(t, fmt.Sprintf("event_%d", i), input)
+				require.Equal(t, pipeline.ActionPass, p.Do(events[i]))
+				require.Same(t, state, p.state.Load())
+				requireStateTestReleased(t, p)
+			}
+
+			// Read every result after later calls have reused and reset the
+			// workspace, including the singleton fast path in strings.Join.
+			for i, event := range events {
+				requireStateJoinTestOutput(t, event, inputs[i])
+				require.Equal(t, tt.finished, event.Root.Dig("finished").AsBool())
+				require.Nil(t, event.Root.Dig("failed"))
+			}
+		})
+	}
+}
+
+func TestPluginJoinOutputDuringConcurrentReuse(t *testing.T) {
+	t.Parallel()
+
+	p := newStateTestPlugin(t, t.Name(), stateJoinTestSource)
+	other := newStateTestPlugin(t, t.Name(), stateJoinTestSource)
+	require.Same(t, p.program.expressions[0], other.program.expressions[0])
+	previousInput := stateJoinTestInput{
+		Parts:     []string{"previous", "result"},
+		Tail:      []string{"previous", "tail"},
+		Separator: ":",
+	}
+	previous := newStateJoinTestEvent(t, "previous", previousInput)
+	require.Equal(t, pipeline.ActionPass, p.Do(previous))
+	wantPrevious := previous.Root.EncodeToString()
+
+	plugins := []*Plugin{p, p, other}
+	events := make([]*pipeline.Event, len(plugins))
+	inputs := make([]stateJoinTestInput, len(plugins))
+	for i := range plugins {
+		parts := make([]string, 64)
+		for j := range parts {
+			parts[j] = fmt.Sprintf("worker-%d-part-%d", i, j)
+		}
+		inputs[i] = stateJoinTestInput{
+			Parts:     parts,
+			Tail:      []string{fmt.Sprintf("worker-%d", i), "tail"},
+			Separator: ":",
+		}
+		events[i] = newStateJoinTestEvent(t, fmt.Sprintf("worker_%d", i), inputs[i])
+	}
+	entered := make(chan core.EvalContext, len(plugins))
+	release := make(chan struct{})
+	before := func(ctx core.EvalContext) {
+		entered <- ctx
+		<-release
+	}
+	wrapStateTestExpr(p, 1, before)
+	wrapStateTestExpr(other, 1, before)
+	results := make(chan pipeline.ActionResult, len(plugins))
+	for i, plugin := range plugins {
+		go func() { results <- plugin.Do(events[i]) }()
+	}
+
+	// Each execution has a joined local before any nested join starts.
+	// Two calls share the plugin; the third shares its prepared program.
+	contexts := make([]core.EvalContext, 0, len(plugins))
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range plugins {
+		select {
+		case ctx := <-entered:
+			contexts = append(contexts, ctx)
+		case <-results:
+			close(release)
+			for range len(plugins) - 1 {
+				<-results
+			}
+			t.Fatal("execution returned before the join overlap check")
+		case <-timer.C:
+			close(release)
+			for range plugins {
+				<-results
+			}
+			t.Fatal("executions did not reach the join overlap check")
+		}
+	}
+	close(release)
+	var changed bool
+	for range 1000 {
+		if previous.Root.EncodeToString() != wantPrevious {
+			changed = true
+		}
+	}
+	actions := make([]pipeline.ActionResult, len(plugins))
+	for i := range actions {
+		actions[i] = <-results
+	}
+	require.NotSame(t, contexts[0], contexts[1])
+	require.NotSame(t, contexts[0], contexts[2])
+	require.NotSame(t, contexts[1], contexts[2])
+	require.False(t, changed, "previous output must not depend on join scratch storage")
+	require.Equal(t, wantPrevious, previous.Root.EncodeToString())
+	for i, event := range events {
+		require.Equal(t, pipeline.ActionPass, actions[i])
+		requireStateJoinTestOutput(t, event, inputs[i])
+	}
+	requireStateTestReleased(t, p)
+	requireStateTestReleased(t, other)
+}
+
+func TestPluginJoinResultsSurviveReentrantCall(t *testing.T) {
+	t.Parallel()
+
+	p := newStateTestPlugin(t, t.Name(), stateJoinTestSource)
+	outerInput := stateJoinTestInput{
+		Parts:     []string{"outer", "result"},
+		Tail:      []string{"outer", "tail"},
+		Separator: ":",
+	}
+	innerInput := stateJoinTestInput{
+		Parts:     []string{"inner", "result"},
+		Tail:      []string{"inner", "tail"},
+		Separator: "/",
+	}
+	outer := newStateJoinTestEvent(t, "outer", outerInput)
+	inner := newStateJoinTestEvent(t, "inner", innerInput)
+	var outerContext, innerContext core.EvalContext
+	var innerResult pipeline.ActionResult
+	wrapStateTestExpr(p, 1, func(ctx core.EvalContext) {
+		if ctx.GetTarget().(*runtime.RootTarget).SourceName == "outer" {
+			outerContext = ctx
+			innerResult = p.Do(inner)
+		} else {
+			innerContext = ctx
+		}
+	})
+
+	require.Equal(t, pipeline.ActionPass, p.Do(outer))
+	require.Equal(t, pipeline.ActionPass, innerResult)
+	require.NotNil(t, outerContext)
+	require.NotNil(t, innerContext)
+	require.NotSame(t, outerContext, innerContext)
+	requireStateJoinTestOutput(t, outer, outerInput)
+	requireStateJoinTestOutput(t, inner, innerInput)
+	requireStateTestReleased(t, p)
+}
+
+func TestPluginSliceResultsSurviveConcurrentReuse(t *testing.T) {
+	t.Parallel()
+
+	const source = `
+		first = slice(.value, 1, end: 17);
+		%saved = first
+		items = [first, {tail: slice(.value, -12)}]
+		key = slice(.key, 1, end: -1)
+		.dynamic = {}
+		.dynamic[key] = slice(slice(.value, 2), 0, end: 8)
+		.value = "overwritten"
+		.key = "overwritten"
+		.out = {local: first, metadata: %saved, items: items}
+		.again = slice(.replacement, 1, end: 5)
+		.replacement = "overwritten"
+	`
+	plugins := []*Plugin{
+		newStateTestPlugin(t, t.Name(), source),
+		newStateTestPlugin(t, t.Name(), source),
+	}
+	require.Same(t, plugins[0].program.expressions[0], plugins[1].program.expressions[0])
+	require.NotSame(t, plugins[0].state.Load(), plugins[1].state.Load())
+
+	for worker := range 4 {
+		t.Run(fmt.Sprintf("worker_%d", worker), func(t *testing.T) {
+			t.Parallel()
+
+			p := plugins[worker%len(plugins)]
+			type expectedEvent struct {
+				event *pipeline.Event
+				want  string
+			}
+			var previous []expectedEvent
+			for iteration := range 8 {
+				value := strings.Repeat(fmt.Sprintf("w%d-e%d-界🙂запрос/", worker, iteration), 256)
+				key := fmt.Sprintf("worker_%d_event_%d", worker, iteration)
+				replacement := fmt.Sprintf("次%d-%d🙂replacement", worker, iteration)
+				input, err := json.Marshal(map[string]any{
+					"value":       value,
+					"key":         "界" + key + "🙂",
+					"replacement": replacement,
+				})
+				require.NoError(t, err)
+				event := newStateTestEvent(t, string(input), t.Name())
+
+				// The reference keeps the old rune-based semantics and does not
+				// call the optimized function to derive expected output.
+				runes := []rune(value)
+				first := string(runes[1:17])
+				want, err := json.Marshal(map[string]any{
+					"value":       "overwritten",
+					"key":         "overwritten",
+					"replacement": "overwritten",
+					"dynamic": map[string]string{
+						key: string(runes[2:10]),
+					},
+					"out": map[string]any{
+						"local":    first,
+						"metadata": first,
+						"items": []any{
+							first,
+							map[string]string{"tail": string(runes[len(runes)-12:])},
+						},
+					},
+					"again": string([]rune(replacement)[1:5]),
+				})
+				require.NoError(t, err)
+				require.Equal(t, pipeline.ActionPass, p.Do(event))
+				previous = append(previous, expectedEvent{
+					event: event,
+					want:  string(want),
+				})
+
+				// Recheck earlier events after each subsequent Do while the
+				// other workers continue on the same plugin and shared program.
+				for _, output := range previous {
+					require.JSONEq(t, output.want, output.event.Root.EncodeToString())
+				}
+			}
+		})
+	}
+}
+
+func TestPluginToStringResultsSurviveConcurrentReuse(t *testing.T) {
+	t.Parallel()
+
+	const source = `
+		first = to_string(.values);
+		%first = first
+		second = to_string(.object);
+		%second = second
+		items = [first, second, to_string([first, to_string([second, 7])])]
+		key = to_string(.key)
+		.dynamic = {}
+		.dynamic[key] = to_string([join(.tail, "/"), first, second])
+		.again = join([to_string(.values), to_string(.object)], "|")
+		.values = "overwritten"
+		.object = "overwritten"
+		.key = "overwritten"
+		.tail = "overwritten"
+		.out = {first: first, second: second, metadata: [%first, %second], items: items}
+	`
+	plugins := []*Plugin{
+		newStateTestPlugin(t, t.Name(), source),
+		newStateTestPlugin(t, t.Name(), source),
+	}
+	require.Same(t, plugins[0].program.expressions[0], plugins[1].program.expressions[0])
+	require.NotSame(t, plugins[0].state.Load(), plugins[1].state.Load())
+
+	type inputSize struct {
+		name  string
+		count int
+	}
+	sizes := []inputSize{
+		{
+			name:  "large",
+			count: 256,
+		},
+		{
+			name:  "small",
+			count: 4,
+		},
+		{
+			name:  "tiny",
+			count: 2,
+		},
+	}
+	for worker := range 4 {
+		t.Run(fmt.Sprintf("worker_%d", worker), func(t *testing.T) {
+			t.Parallel()
+
+			p := plugins[worker%len(plugins)]
+			type expectedEvent struct {
+				event *pipeline.Event
+				want  string
+			}
+			var previous []expectedEvent
+			for round := range 2 {
+				for _, size := range sizes {
+					marker := fmt.Sprintf("worker_%d_round_%d_%s", worker, round, size.name)
+					values := make([]string, size.count)
+					for i := range values {
+						values[i] = fmt.Sprintf("%s-value_%d-界🙂\n\"quoted\"", marker, i)
+					}
+					left := []string{marker, "nested界"}
+					right := []string{"tail", marker}
+					tail := []string{marker, "joined🙂"}
+					input, err := json.Marshal(map[string]any{
+						"values": values,
+						"object": map[string]any{"nested": [][]string{left, right}},
+						"key":    []any{marker, round},
+						"tail":   tail,
+					})
+					require.NoError(t, err)
+					event := newStateTestEvent(t, string(input), marker)
+
+					// Derive the expected display syntax independently of Value.String
+					// and keep formatted objects to one key, whose order is stable.
+					first := stateToStringExpectedArray(values)
+					second := fmt.Sprintf(`{"nested": [%s, %s]}`,
+						stateToStringExpectedArray(left), stateToStringExpectedArray(right))
+					inner := "[" + strconv.Quote(second) + ", 7]"
+					key := fmt.Sprintf("[%q, %d]", marker, round)
+					want, err := json.Marshal(map[string]any{
+						"values": "overwritten",
+						"object": "overwritten",
+						"key":    "overwritten",
+						"tail":   "overwritten",
+						"dynamic": map[string]string{
+							key: stateToStringExpectedArray([]string{strings.Join(tail, "/"), first, second}),
+						},
+						"again": first + "|" + second,
+						"out": map[string]any{
+							"first":    first,
+							"second":   second,
+							"metadata": []string{first, second},
+							"items": []string{
+								first,
+								second,
+								stateToStringExpectedArray([]string{first, inner}),
+							},
+						},
+					})
+					require.NoError(t, err)
+					require.Equal(t, pipeline.ActionPass, p.Do(event))
+					previous = append(previous, expectedEvent{
+						event: event,
+						want:  string(want),
+					})
+
+					// Later large and small calls share scratch with join while other
+					// workers execute the same plugin and prepared program.
+					for _, output := range previous {
+						require.JSONEq(t, output.want, output.event.Root.EncodeToString())
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPluginStdlibScratchSurvivesInterruptedExecution(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name      string
+		ending    string
+		wantPanic bool
+	}
+	tests := []testCase{
+		{
+			name:   "function error after partial fill",
+			ending: `.failed = join(["first", "second", 7], "/")`,
+		},
+		{
+			name:   "abort",
+			ending: `abort`,
+		},
+		{
+			name:      "panic",
+			wantPanic: true,
+		},
+	}
+	type eventCase struct {
+		name        string
+		count       int
+		interrupted bool
+	}
+	eventCases := []eventCase{
+		{
+			name:  "previous",
+			count: 64,
+		},
+		{
+			name:        "interrupted",
+			count:       256,
+			interrupted: true,
+		},
+		{
+			name:  "next",
+			count: 4,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			source := `
+				.before = [saved, %saved]
+				saved = to_string(.values);
+				%saved = saved
+				joined = join(.values, "|")
+				prefix = slice(joined, 0, end: 8)
+				.out = {text: saved, joined: joined, prefix: prefix, metadata: %saved}
+				.values = "overwritten"
+			`
+			if tt.ending != "" {
+				source += "\nif .interrupt {\n" + tt.ending + "\n}\n"
+			}
+			source += "\n.finished = true\n"
+			p := newStateTestPlugin(t, t.Name(), source)
+			state := p.state.Load()
+			if tt.wantPanic {
+				// The helper copies the expression slice before wrapping it, so
+				// the cached prepared program remains unchanged for other users.
+				wrapStateTestExpr(p, len(p.program.expressions)-1, func(ctx core.EvalContext) {
+					if ctx.GetTarget().(*runtime.RootTarget).SourceName == "interrupted" {
+						panic("stdlib cleanup panic")
+					}
+				})
+			}
+			type expectedEvent struct {
+				event *pipeline.Event
+				want  string
+			}
+			var outputs []expectedEvent
+			for _, input := range eventCases {
+				values := make([]string, input.count)
+				for i := range values {
+					values[i] = fmt.Sprintf("%s-界🙂-%d", input.name, i)
+				}
+				encoded, err := json.Marshal(map[string]any{
+					"values":    values,
+					"interrupt": input.interrupted,
+				})
+				require.NoError(t, err)
+				event := newStateTestEvent(t, string(encoded), input.name)
+				if tt.wantPanic && input.interrupted {
+					require.PanicsWithValue(t, "stdlib cleanup panic", func() { p.Do(event) })
+				} else {
+					require.Equal(t, pipeline.ActionPass, p.Do(event))
+				}
+				require.Same(t, state, p.state.Load(), "interrupted calls must return their execution state")
+				requireStateTestReleased(t, p)
+
+				joined := strings.Join(values, "|")
+				formatted := stateToStringExpectedArray(values)
+				want := map[string]any{
+					"values":    "overwritten",
+					"interrupt": input.interrupted,
+					"before":    []any{nil, nil},
+					"out": map[string]string{
+						"text":     formatted,
+						"joined":   joined,
+						"prefix":   string([]rune(joined)[:8]),
+						"metadata": formatted,
+					},
+				}
+				if !input.interrupted {
+					want["finished"] = true
+				}
+				wantJSON, err := json.Marshal(want)
+				require.NoError(t, err)
+				outputs = append(outputs, expectedEvent{
+					event: event,
+					want:  string(wantJSON),
+				})
+
+				// Both functions reuse one cache across success, interruption,
+				// and recovery; all earlier event outputs must remain intact.
+				for _, output := range outputs {
+					require.JSONEq(t, output.want, output.event.Root.EncodeToString())
+				}
+			}
+		})
+	}
+}
+
 const stateTestOverlapSource = `
 	local = .value;
 	%local = trim(.value, " ")
@@ -330,4 +997,46 @@ func requireStateTestReleased(t *testing.T, p *Plugin) {
 	require.NotNil(t, state)
 	require.Nil(t, state.target.Root)
 	require.Empty(t, state.target.SourceName)
+}
+
+const stateJoinTestSource = `
+	first = join(.parts, .separator);
+	%saved = first
+	items = [first, join([join(.tail, "/"), first], ":")]
+	.out = {first: first, items: items, saved: %saved}
+	.again = join(.tail, "-")
+`
+
+type stateJoinTestInput struct {
+	Parts     []string `json:"parts"`
+	Tail      []string `json:"tail"`
+	Separator string   `json:"separator"`
+}
+
+func newStateJoinTestEvent(t *testing.T, name string, input stateJoinTestInput) *pipeline.Event {
+	t.Helper()
+	encoded, err := json.Marshal(input)
+	require.NoError(t, err)
+	return newStateTestEvent(t, string(encoded), name)
+}
+
+func requireStateJoinTestOutput(t *testing.T, event *pipeline.Event, input stateJoinTestInput) {
+	t.Helper()
+	first := strings.Join(input.Parts, input.Separator)
+	want, err := json.Marshal(map[string]any{
+		"first": first,
+		"items": []string{first, strings.Join(input.Tail, "/") + ":" + first},
+		"saved": first,
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), event.Root.Dig("out").EncodeToString())
+	require.Equal(t, strings.Join(input.Tail, "-"), event.Root.Dig("again").AsString())
+}
+
+func stateToStringExpectedArray(values []string) string {
+	quoted := make([]string, len(values))
+	for i, value := range values {
+		quoted[i] = strconv.Quote(value)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }

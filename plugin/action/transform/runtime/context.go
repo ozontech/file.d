@@ -68,9 +68,9 @@ func (c *Context) GetTarget() core.Target {
 	return c.target
 }
 
-// PlanCall preserves path arguments for unprepared specialized calls. Resolve the
-// function against this context's registry without mutating the shared AST.
-// Ordinary calls still go through CallFunc, including custom implementations.
+// PlanCall preserves path arguments when a call has no attached executor.
+// It resolves the function against this context's registry. Value functions
+// use CallFunc, including custom implementations.
 func (c *Context) PlanCall(expr *core.CallExpr) (core.CallExecutor, error) {
 	fn, ok := c.registry.Get(expr.Name)
 	if !ok || !fn.RequiresPreparation() {

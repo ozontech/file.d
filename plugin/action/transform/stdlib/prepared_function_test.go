@@ -8,12 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type specializedTestContext struct {
+type fieldTestContext struct {
 	core.EvalContext
 	target core.Target
 }
 
-func (c *specializedTestContext) GetTarget() core.Target { return c.target }
+func (c *fieldTestContext) GetTarget() core.Target { return c.target }
 
 type fieldTestTarget struct {
 	core.Target
@@ -33,17 +33,17 @@ func (t *fieldTestTarget) Rename(source, destination core.Path, override bool) (
 	return true, t.err
 }
 
-func registeredFunctionNames(specialized bool) []string {
+func registeredFunctionNames(requiresPreparation bool) []string {
 	var names []string
 	for name, fn := range GetRegistry().functions {
-		if fn.RequiresPreparation() == specialized {
+		if fn.RequiresPreparation() == requiresPreparation {
 			names = append(names, name)
 		}
 	}
 	return names
 }
 
-func TestRegisteredSpecializedFunctionsPrepareCalls(t *testing.T) {
+func TestRegisteredPreparedFunctions(t *testing.T) {
 	t.Parallel()
 
 	type testCase struct {
@@ -82,7 +82,7 @@ func TestRegisteredSpecializedFunctionsPrepareCalls(t *testing.T) {
 			for range 2 {
 				// The same plan must always use the current execution's event.
 				target := &fieldTestTarget{}
-				ctx := &specializedTestContext{target: target}
+				ctx := &fieldTestContext{target: target}
 				prepared, err := expr.Eval(ctx)
 				require.NoError(t, err)
 				require.Equal(t, core.BoolValue{V: true}, prepared)
@@ -90,7 +90,7 @@ func TestRegisteredSpecializedFunctionsPrepareCalls(t *testing.T) {
 				require.False(t, target.override)
 			}
 			failure := errors.New("target failed")
-			_, err := expr.Eval(&specializedTestContext{target: &fieldTestTarget{err: failure}})
+			_, err := expr.Eval(&fieldTestContext{target: &fieldTestTarget{err: failure}})
 			require.ErrorIs(t, err, failure)
 			_, err = fn.Resolve(nil, nil)
 			require.ErrorContains(t, err, "requires call preparation")
@@ -100,17 +100,17 @@ func TestRegisteredSpecializedFunctionsPrepareCalls(t *testing.T) {
 	}
 }
 
-type specializedProbe struct {
+type preparedFunctionProbe struct {
 	name   string
 	params []Parameter
 	plan   core.CallExecutor
 }
 
-func (f *specializedProbe) Name() string                                    { return f.name }
-func (f *specializedProbe) Params() []Parameter                             { return f.params }
-func (f *specializedProbe) PrepareCall(_ []core.Argument) core.CallExecutor { return f.plan }
+func (f *preparedFunctionProbe) Name() string                                    { return f.name }
+func (f *preparedFunctionProbe) Params() []Parameter                             { return f.params }
+func (f *preparedFunctionProbe) PrepareCall(_ []core.Argument) core.CallExecutor { return f.plan }
 
-func TestRegistryUsesSpecializedExecutor(t *testing.T) {
+func TestRegistryUsesPreparedFunctionExecutor(t *testing.T) {
 	t.Parallel()
 
 	args := []core.Argument{
@@ -118,7 +118,7 @@ func TestRegistryUsesSpecializedExecutor(t *testing.T) {
 			Value: &core.PathExpr{Segments: []core.PathSegment{{Field: "field"}}},
 		},
 	}
-	probe := &specializedProbe{
+	probe := &preparedFunctionProbe{
 		name:   "custom_function",
 		params: (exists{}).Params(),
 		plan:   (exists{}).PrepareCall(args),
@@ -130,14 +130,14 @@ func TestRegistryUsesSpecializedExecutor(t *testing.T) {
 	require.NoError(t, fn.ValidateCall(nil, args))
 	expr := &core.CallExpr{Args: args, Plan: fn.PrepareCall(args)}
 	require.Same(t, probe.plan, expr.Plan)
-	result, err := expr.Eval(&specializedTestContext{target: &fieldTestTarget{}})
+	result, err := expr.Eval(&fieldTestContext{target: &fieldTestTarget{}})
 	require.NoError(t, err)
 	require.Equal(t, core.BoolValue{V: true}, result)
 }
 
 type ambiguousFunction struct {
 	*mockFn
-	SpecializedFunction
+	PreparedFunction
 }
 
 // Resolve the embedded descriptor ambiguity, but keep both execution methods.
@@ -161,7 +161,7 @@ func TestRegisterRejectsInvalidArgumentModes(t *testing.T) {
 				Mode: PathArgument,
 			},
 			valueOnly: true,
-			err:       "requires SpecializedFunction",
+			err:       "requires PreparedFunction",
 		},
 		{
 			name: "default path",
@@ -201,7 +201,7 @@ func TestRegisterRejectsInvalidArgumentModes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var fn Callable = &specializedProbe{params: []Parameter{tt.param}}
+			var fn Callable = &preparedFunctionProbe{params: []Parameter{tt.param}}
 			if tt.valueOnly {
 				fn = &mockFn{params: []Parameter{tt.param}}
 			}

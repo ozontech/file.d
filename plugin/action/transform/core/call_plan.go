@@ -8,18 +8,23 @@ type CallExecutor interface {
 	EvalCall(ctx EvalContext, expr *CallExpr) (Value, error)
 }
 
-// CallPlanner resolves unprepared specialized calls against the current context.
+// CallPlanner resolves calls that require preparation against the current context.
 // A nil executor preserves CallFunc. The shared expression must not be modified.
 type CallPlanner interface {
 	PlanCall(expr *CallExpr) (CallExecutor, error)
 }
+
+// StatefulCallFunc executes a call with arguments in parameter order. State is
+// nil for contexts without a CallStateProvider. The function must not retain
+// state or args, mutate shared defaults, or return values backed by reusable storage.
+type StatefulCallFunc func(state *CallState, pos Position, args []Value) (Value, error)
 
 // CallPlan is an immutable binding of source arguments to parameter slots.
 // Only the layout and callable are shared; each evaluation owns its values.
 type CallPlan struct {
 	slots    []int
 	defaults []Value
-	call     func(*CallState, Position, []Value) (Value, error)
+	call     StatefulCallFunc
 }
 
 // NewCallPlan binds an already validated call. slots maps each source argument
@@ -31,11 +36,8 @@ func NewCallPlan(slots []int, defaults []Value, call func(Position, []Value) (Va
 	})
 }
 
-// NewStatefulCallPlan also passes the current execution's state to the callable.
-// State is nil for contexts without CallStateProvider. Neither state nor the
-// argument slice may be retained by the callable. Returned values may outlive
-// the call and must not depend on mutable storage reused by subsequent calls.
-func NewStatefulCallPlan(slots []int, defaults []Value, call func(*CallState, Position, []Value) (Value, error)) *CallPlan {
+// NewStatefulCallPlan binds a call that receives the current execution's state.
+func NewStatefulCallPlan(slots []int, defaults []Value, call StatefulCallFunc) *CallPlan {
 	return &CallPlan{
 		slots:    slices.Clone(slots),
 		defaults: slices.Clone(defaults),

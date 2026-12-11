@@ -97,7 +97,7 @@ func TestRegisteredFunctionsPrepareCalls(t *testing.T) {
 		},
 	}
 
-	// Every value function must have a case; specialized functions are covered separately.
+	// Every registered value function must have a case here.
 	names := make([]string, len(tests))
 	for i, tt := range tests {
 		names[i] = tt.name
