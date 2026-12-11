@@ -45,9 +45,8 @@ type indexedFunction interface {
 }
 
 // statefulIndexedFunction optionally uses execution-owned scratch storage.
-// State can be nil; implementations must then work without reuse. Neither state
-// nor args may escape the call, and returned values must survive later reuse.
-// Call and CallIndexed remain the supported entry points without runtime state.
+// Prepared calls supply the current execution's state. Direct calls may pass nil.
+// Neither state nor args may escape the call, and results must survive later reuse.
 type statefulIndexedFunction interface {
 	indexedFunction
 	CallIndexedWithState(state *core.CallState, args []core.Value) (core.Value, error)

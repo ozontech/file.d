@@ -18,7 +18,7 @@ func preparedTestCall(t *testing.T, fn *CompiledFunc, args []core.Argument) (cor
 	plan := fn.PrepareCall(args)
 	require.NotNil(t, plan)
 	expr := &core.CallExpr{Node: core.NewNode(preparedTestPosition{}), Name: fn.Name(), Args: args, Plan: plan}
-	return expr.Eval(nil)
+	return expr.Eval(&preparedStateContext{})
 }
 
 func TestPreparedStringCalls(t *testing.T) {

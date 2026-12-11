@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ozontech/file.d/plugin/action/transform/core"
+	"github.com/ozontech/file.d/plugin/action/transform/runtime"
 	"github.com/ozontech/file.d/plugin/action/transform/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -293,32 +294,11 @@ t.a = 2
 	// Run the program twice against the same AST; the second run must see the
 	// original table, not the one the first run wrote to.
 	for range 2 {
-		ctx := newFoldTestContext()
+		ctx := runtime.NewContext(nil, stdlib.GetRegistry())
 		for _, e := range exprs {
 			_, err := e.Eval(ctx)
 			require.NoError(t, err)
 		}
 		assert.Equal(t, core.IntegerValue{V: 1}, table.V["a"], "the folded table was mutated")
 	}
-}
-
-// foldTestContext is the smallest EvalContext that supports variables; the
-// mutation test needs no event target.
-type foldTestContext struct {
-	vars map[string]core.Value
-}
-
-func newFoldTestContext() *foldTestContext {
-	return &foldTestContext{vars: make(map[string]core.Value)}
-}
-
-func (c *foldTestContext) GetVar(name string) (core.Value, bool) {
-	v, ok := c.vars[name]
-	return v, ok
-}
-func (c *foldTestContext) SetVar(name string, v core.Value) { c.vars[name] = v }
-func (c *foldTestContext) DeleteVar(name string)            { delete(c.vars, name) }
-func (c *foldTestContext) GetTarget() core.Target           { return nil }
-func (c *foldTestContext) CallFunc(_ core.Position, _ string, _ []core.Value, _ map[string]core.Value) (core.Value, error) {
-	return core.NullValue{}, nil
 }

@@ -11,10 +11,10 @@ import (
 
 type preparedStateContext struct {
 	core.EvalContext
-	state *core.CallState
+	state core.CallState
 }
 
-func (c *preparedStateContext) CallState() *core.CallState { return c.state }
+func (c *preparedStateContext) CallState() *core.CallState { return &c.state }
 
 type preparedIndexedProbe struct {
 	params []Parameter
@@ -73,36 +73,6 @@ func preparedStateParams() []Parameter {
 func TestPreparedCallPassesCurrentExecutionState(t *testing.T) {
 	t.Parallel()
 
-	firstState := &core.CallState{}
-	secondState := &core.CallState{}
-	type testCase struct {
-		name string
-		ctx  core.EvalContext
-		want *core.CallState
-	}
-	tests := []testCase{
-		{
-			name: "first execution",
-			ctx:  &preparedStateContext{state: firstState},
-			want: firstState,
-		},
-		{
-			name: "second execution",
-			ctx:  &preparedStateContext{state: secondState},
-			want: secondState,
-		},
-		{
-			name: "nil state",
-			ctx:  &preparedStateContext{},
-		},
-		{
-			name: "context without state provider",
-			ctx:  &struct{ core.EvalContext }{},
-		},
-		{
-			name: "nil context",
-		},
-	}
 	probe := &preparedStateProbe{
 		preparedIndexedProbe: preparedIndexedProbe{params: preparedStateParams()},
 	}
@@ -126,21 +96,14 @@ func TestPreparedCallPassesCurrentExecutionState(t *testing.T) {
 	require.NotNil(t, expr.Plan)
 	want := core.ArrayValue{V: []core.Value{str("input"), str("first default"), str("provided")}}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			probe.calls = nil
-
-			got, callErr := expr.Eval(tt.ctx)
-
-			require.NoError(t, callErr)
-			require.Equal(t, want, got)
-			require.Equal(t, []string{"state"}, probe.calls)
-			if tt.want == nil {
-				require.Nil(t, probe.state)
-			} else {
-				require.Same(t, tt.want, probe.state)
-			}
-		})
+	for range 2 {
+		ctx := &preparedStateContext{}
+		probe.calls = nil
+		got, err := expr.Eval(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, []string{"state"}, probe.calls)
+		require.Same(t, ctx.CallState(), probe.state)
 	}
 }
 
@@ -163,7 +126,7 @@ func TestPreparedCallKeepsIndexedFunctions(t *testing.T) {
 	}
 	require.NotNil(t, expr.Plan)
 
-	got, err := expr.Eval(&preparedStateContext{state: &core.CallState{}})
+	got, err := expr.Eval(&preparedStateContext{})
 
 	require.NoError(t, err)
 	require.Equal(t, core.ArrayValue{V: []core.Value{str("input"), str("first default"), str("second default")}}, got)
@@ -302,7 +265,7 @@ func TestPreparedStatefulCallPreservesErrorsAndEvaluationOrder(t *testing.T) {
 			}
 			require.NotNil(t, expr.Plan)
 
-			got, err := expr.Eval(&preparedStateContext{state: &core.CallState{}})
+			got, err := expr.Eval(&preparedStateContext{})
 
 			require.EqualError(t, err, tt.wantError)
 			if tt.wantCause != nil {

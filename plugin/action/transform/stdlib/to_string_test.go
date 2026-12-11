@@ -216,9 +216,8 @@ func checkToStringCallModes(t *testing.T, value core.Value, wantDirect, wantPrep
 		Plan: fn.PrepareCall(args),
 	}
 	require.NotNil(t, expr.Plan)
-	state := &core.CallState{}
-	t.Cleanup(state.Reset)
-	ctx := &preparedStateContext{state: state}
+	ctx := &preparedStateContext{}
+	t.Cleanup(ctx.CallState().Reset)
 	type callMode struct {
 		name string
 		call func() (core.Value, error)
@@ -249,16 +248,9 @@ func checkToStringCallModes(t *testing.T, value core.Value, wantDirect, wantPrep
 		{
 			name: "stateful reused state",
 			call: func() (core.Value, error) {
-				return toString{}.CallIndexedWithState(state, values)
+				return toString{}.CallIndexedWithState(ctx.CallState(), values)
 			},
 			want: wantDirect,
-		},
-		{
-			name: "prepared nil state",
-			call: func() (core.Value, error) {
-				return expr.Eval(nil)
-			},
-			want: wantPrepared,
 		},
 		{
 			name: "prepared reused state",

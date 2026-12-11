@@ -91,6 +91,7 @@ type mockContext struct {
 	vars   map[string]Value
 	target *mockTarget
 	funcs  map[string]func([]Value, map[string]Value) (Value, error)
+	calls  CallState
 }
 
 func newMockCtx() *mockContext {
@@ -108,6 +109,7 @@ func (c *mockContext) GetVar(name string) (Value, bool) {
 func (c *mockContext) SetVar(name string, val Value) { c.vars[name] = val }
 func (c *mockContext) DeleteVar(name string)         { delete(c.vars, name) }
 func (c *mockContext) GetTarget() Target             { return c.target }
+func (c *mockContext) CallState() *CallState         { return &c.calls }
 
 func (c *mockContext) CallFunc(pos Position, name string, positional []Value, named map[string]Value) (Value, error) {
 	fn, ok := c.funcs[name]

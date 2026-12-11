@@ -14,9 +14,9 @@ type CallPlanner interface {
 	PlanCall(expr *CallExpr) (CallExecutor, error)
 }
 
-// StatefulCallFunc executes a call with arguments in parameter order. State is
-// nil for contexts without a CallStateProvider. The function must not retain
-// state or args, mutate shared defaults, or return values backed by reusable storage.
+// StatefulCallFunc receives the current execution's state and arguments in
+// parameter order. The function must not retain state or args, mutate shared
+// defaults, or return values backed by reusable storage.
 type StatefulCallFunc func(state *CallState, pos Position, args []Value) (Value, error)
 
 // CallPlan is an immutable binding of source arguments to parameter slots.
@@ -46,17 +46,10 @@ func NewStatefulCallPlan(slots []int, defaults []Value, call StatefulCallFunc) *
 }
 
 func (p *CallPlan) EvalCall(ctx EvalContext, expr *CallExpr) (Value, error) {
-	var state *CallState
-	if provider, ok := ctx.(CallStateProvider); ok {
-		state = provider.CallState()
-	}
-	var values []Value
-	if state != nil {
-		values = state.acquire(len(p.defaults))
-		defer state.release(values)
-	} else {
-		values = make([]Value, len(p.defaults))
-	}
+	state := ctx.CallState()
+	values := state.acquire(len(p.defaults))
+	defer state.release(values)
+
 	copy(values, p.defaults)
 	for i, arg := range expr.Args {
 		value, err := arg.Value.Eval(ctx)

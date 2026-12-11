@@ -12,8 +12,10 @@ function must not require a name-specific parser or compiler branch.
 | `PreparedFunction` | Builds its own `core.CallExecutor` from validated argument expressions | `exists`, `rename` |
 
 Both interfaces supply `Name()` and `Params()`. A registered implementation
-provides exactly one of them. Ordinary functions keep `Call`, `CallIndexed`,
-and optional `CallIndexedWithState`; their argument storage is unchanged.
+provides exactly one of them. Ordinary functions provide `Call`, `CallIndexed`,
+and optionally `CallIndexedWithState`. For each prepared value call, `CallPlan`
+borrows argument slots from the non-nil state returned by `EvalContext.CallState()`
+and releases them when the call ends.
 
 Implement `PreparedFunction` when an operation needs expressions such as event
 paths. Its executor implements `EvalCall`. For example,

@@ -173,20 +173,31 @@ func TestCallPlanMaterializesInSourceOrder(t *testing.T) {
 }
 
 func TestCallPlanOwnsArgumentStorage(t *testing.T) {
-	tests := []struct {
+	type testCase struct {
 		name           string
 		changeMetadata bool
 		clearArgs      bool
-	}{
-		{name: "caller changes layout and defaults", changeMetadata: true},
-		{name: "callee clears invocation slots", clearArgs: true},
+	}
+	tests := []testCase{
+		{
+			name:           "caller changes layout and defaults",
+			changeMetadata: true,
+		},
+		{
+			name:      "callee clears invocation slots",
+			clearArgs: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx := &callPlanContext{result: NullValue{}, clearArgs: tt.clearArgs}
+			ctx := &callPlanContext{
+				mockContext: newMockCtx(),
+				result:      NullValue{},
+				clearArgs:   tt.clearArgs,
+			}
 			slots := []int{1}
 			defaults := []Value{StringValue{V: "default"}, nil}
 			expr := &CallExpr{

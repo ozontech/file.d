@@ -231,9 +231,8 @@ func TestSlice(t *testing.T) {
 				Plan: fn.PrepareCall(args),
 			}
 			require.NotNil(t, expr.Plan)
-			state := &core.CallState{}
-			t.Cleanup(state.Reset)
-			ctx := &preparedStateContext{state: state}
+			ctx := &preparedStateContext{}
+			t.Cleanup(ctx.CallState().Reset)
 			type callMode struct {
 				name string
 				call func() (core.Value, error)
@@ -249,12 +248,6 @@ func TestSlice(t *testing.T) {
 					name: "indexed",
 					call: func() (core.Value, error) {
 						return slice{}.CallIndexed(values)
-					},
-				},
-				{
-					name: "prepared without state",
-					call: func() (core.Value, error) {
-						return expr.Eval(nil)
 					},
 				},
 				{

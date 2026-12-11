@@ -8,13 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type reusableCallPlanContext struct {
-	*callPlanContext
-	state *CallState
-}
-
-func (c *reusableCallPlanContext) CallState() *CallState { return c.state }
-
 func TestCallPlanReleasesFrames(t *testing.T) {
 	t.Parallel()
 
@@ -66,10 +59,7 @@ func TestCallPlanReleasesFrames(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx := &reusableCallPlanContext{
-				callPlanContext: &callPlanContext{mockContext: newMockCtx()},
-				state:           &CallState{},
-			}
+			ctx := &callPlanContext{mockContext: newMockCtx()}
 			result := ObjectValue{V: map[string]Value{"saved": StringValue{V: "original"}}}
 			failed := false
 			inner := &CallExpr{
@@ -94,7 +84,7 @@ func TestCallPlanReleasesFrames(t *testing.T) {
 					},
 				},
 				Plan: NewStatefulCallPlan([]int{0, 1}, make([]Value, 2), func(state *CallState, _ Position, args []Value) (Value, error) {
-					require.Same(t, ctx.state, state)
+					require.Same(t, ctx.CallState(), state)
 					if !failed && tc.panicInCall {
 						panic("call panic")
 					}
@@ -115,15 +105,15 @@ func TestCallPlanReleasesFrames(t *testing.T) {
 				_, err := outer.Eval(ctx)
 				require.ErrorIs(t, err, tc.wantErr)
 			}
-			requireReleasedCallFrames(t, ctx.state)
+			requireReleasedCallFrames(t, ctx.CallState())
 			require.Zero(t, ctx.fallbackCalls)
 
 			failed = true
 			value, err := inner.Eval(ctx)
 			require.NoError(t, err)
 			require.Equal(t, result, value)
-			requireReleasedCallFrames(t, ctx.state)
-			ctx.state.Reset()
+			requireReleasedCallFrames(t, ctx.CallState())
+			ctx.CallState().Reset()
 			require.Equal(t, StringValue{V: "original"}, value.(ObjectValue).V["saved"])
 		})
 	}
@@ -159,10 +149,7 @@ func TestCallPlanReusedFramesMaterializeInSourceOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx := &reusableCallPlanContext{
-				callPlanContext: &callPlanContext{mockContext: newMockCtx()},
-				state:           &CallState{},
-			}
+			ctx := &callPlanContext{mockContext: newMockCtx()}
 			for range 3 {
 				root, err := insaneJSON.DecodeString(tc.input)
 				require.NoError(t, err)
@@ -196,7 +183,7 @@ func TestCallPlanReusedFramesMaterializeInSourceOrder(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, []Value{StringValue{V: "second"}, tc.want}, ctx.args)
 				require.Equal(t, []string{"first", "second", "call"}, ctx.steps)
-				requireReleasedCallFrames(t, ctx.state)
+				requireReleasedCallFrames(t, ctx.CallState())
 			}
 		})
 	}
@@ -216,12 +203,9 @@ func requireReleasedCallFrames(t *testing.T, state *CallState) {
 func TestCallPlanRestoresDefaultsOnReusedFrames(t *testing.T) {
 	t.Parallel()
 
-	ctx := &reusableCallPlanContext{
-		callPlanContext: &callPlanContext{
-			mockContext: newMockCtx(),
-			clearArgs:   true,
-		},
-		state: &CallState{},
+	ctx := &callPlanContext{
+		mockContext: newMockCtx(),
+		clearArgs:   true,
 	}
 	defaults := []Value{StringValue{V: "default"}, nil}
 	expr := &CallExpr{
@@ -234,17 +218,14 @@ func TestCallPlanRestoresDefaultsOnReusedFrames(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []Value{StringValue{V: "default"}, StringValue{V: "input"}}, ctx.args)
 		require.Equal(t, []Value{StringValue{V: "default"}, nil}, defaults)
-		requireReleasedCallFrames(t, ctx.state)
+		requireReleasedCallFrames(t, ctx.CallState())
 	}
 }
 
 func TestCallPlanNestedResultSurvivesNextArgument(t *testing.T) {
 	t.Parallel()
 
-	ctx := &reusableCallPlanContext{
-		callPlanContext: &callPlanContext{mockContext: newMockCtx()},
-		state:           &CallState{},
-	}
+	ctx := &callPlanContext{mockContext: newMockCtx()}
 	plan := NewCallPlan([]int{0}, make([]Value, 1), func(_ Position, args []Value) (Value, error) {
 		return args[0], ctx.err
 	})
@@ -273,6 +254,6 @@ func TestCallPlanNestedResultSurvivesNextArgument(t *testing.T) {
 		_, err := expr.Eval(ctx)
 		require.NoError(t, err)
 		require.Equal(t, want, ctx.args[0])
-		requireReleasedCallFrames(t, ctx.state)
+		requireReleasedCallFrames(t, ctx.CallState())
 	}
 }

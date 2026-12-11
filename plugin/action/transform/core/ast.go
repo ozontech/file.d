@@ -14,6 +14,8 @@ type EvalContext interface {
 	DeleteVar(string)
 	GetTarget() Target
 	CallFunc(pos Position, name string, positional []Value, named map[string]Value) (Value, error)
+	// CallState returns the non-nil state owned by this execution.
+	CallState() *CallState
 }
 
 type Position interface {

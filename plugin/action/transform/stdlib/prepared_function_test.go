@@ -9,7 +9,7 @@ import (
 )
 
 type fieldTestContext struct {
-	core.EvalContext
+	preparedStateContext
 	target core.Target
 }
 

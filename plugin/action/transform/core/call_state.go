@@ -7,12 +7,6 @@ const (
 	maxRetainedStrings    = 64
 )
 
-// CallStateProvider exposes execution-local storage to prepared calls.
-// Contexts without it keep allocating independent argument slices.
-type CallStateProvider interface {
-	CallState() *CallState
-}
-
 // CallState reuses argument and scratch storage for successive and nested calls.
 // It belongs to one execution context and must not be used concurrently.
 // The zero value is ready for use.

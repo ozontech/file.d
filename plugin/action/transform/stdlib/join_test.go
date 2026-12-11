@@ -100,8 +100,8 @@ func TestJoin(t *testing.T) {
 				Plan: fn.PrepareCall(args),
 			}
 			require.NotNil(t, expr.Plan)
-			state := &core.CallState{}
-			t.Cleanup(state.Reset)
+			ctx := &preparedStateContext{}
+			t.Cleanup(ctx.CallState().Reset)
 			type callMode struct {
 				name string
 				call func() (core.Value, error)
@@ -128,19 +128,13 @@ func TestJoin(t *testing.T) {
 				{
 					name: "stateful reused state",
 					call: func() (core.Value, error) {
-						return join{}.CallIndexedWithState(state, values)
-					},
-				},
-				{
-					name: "prepared nil state",
-					call: func() (core.Value, error) {
-						return expr.Eval(nil)
+						return join{}.CallIndexedWithState(ctx.CallState(), values)
 					},
 				},
 				{
 					name: "prepared reused state",
 					call: func() (core.Value, error) {
-						return expr.Eval(&preparedStateContext{state: state})
+						return expr.Eval(ctx)
 					},
 				},
 			}
