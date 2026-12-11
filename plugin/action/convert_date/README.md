@@ -27,7 +27,7 @@ The value is resolved with Go's [time.LoadLocation](https://pkg.go.dev/time#Load
 
 The standard file.d binary embeds the IANA timezone database via [time/tzdata](https://pkg.go.dev/time/tzdata), so named zones resolve even when the host has no tzdata installed. `Local` is not part of that embedded database and always comes from the OS environment.
 
-In a Docker container the default `Local` may silently become `UTC`: minimal images (`scratch`, `alpine`) have no `/etc/localtime` and no `TZ` variable, so Go falls back to `UTC`. To pin the behavior, set the `TZ` environment variable, mount `/etc/localtime`, or set `fallback_source_time_zone` to an explicit IANA name. If the configured value can't be resolved at all (e.g. a custom build without `time/tzdata` running in a container without system tzdata), the plugin silently falls back to `UTC`.
+In a Docker container the default `Local` may silently become `UTC`: minimal images (`scratch`, `alpine`) have no `/etc/localtime` and no `TZ` variable, so Go falls back to `UTC`. To pin the behavior, set the `TZ` environment variable, mount `/etc/localtime`, or set `fallback_source_time_zone` to an explicit IANA name. If the configured value can't be resolved at all (e.g. a custom build without `time/tzdata` running in a container without system tzdata), the plugin logs a warning and falls back to `UTC`.
 
 <br>
 
