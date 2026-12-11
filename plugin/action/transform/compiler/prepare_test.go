@@ -68,13 +68,14 @@ func checkPreparedCalls(t *testing.T, source, input, wantEvent, wantErr string) 
 }
 
 func TestPrepareMatchesGeneralCalls(t *testing.T) {
-	tests := []struct {
+	type testCase struct {
 		name   string
 		source string
 		input  string
 		want   string
 		err    string
-	}{
+	}
+	tests := []testCase{
 		{
 			name: "dynamic nested calls",
 			source: `
@@ -338,11 +339,11 @@ func TestPrepareMatchesGeneralCalls(t *testing.T) {
 			err:   core.AbortError.Error(),
 		},
 		{
-			name:   "assignment index retains runtime validation",
-			source: `.items[unknown()] = 1`,
-			input:  `{"items":[]}`,
-			want:   `{"items":[]}`,
-			err:    `unknown function "unknown"`,
+			name:   "assignment value is evaluated before the index fails",
+			source: `.fields[upcase(.key)] = (.written = 1)`,
+			input:  `{"key":42}`,
+			want:   `{"key":42,"written":1}`,
+			err:    `function "upcase": argument "value": expected string, got integer`,
 		},
 	}
 
@@ -426,12 +427,58 @@ func TestPrepareSelectsCallPath(t *testing.T) {
 	}
 }
 
+func TestPrepareCallsInAssignmentTargets(t *testing.T) {
+	const source = `
+		.fields[upcase(.key)] = upcase(.key)
+		fields = {}
+		fields[before(.key, "-")] = true
+		.local = fields
+	`
+	type testCase struct {
+		name      string
+		prepared  bool
+		wantCalls []string
+	}
+	tests := []testCase{
+		{
+			name:      "validated",
+			prepared:  false,
+			wantCalls: []string{"upcase", "upcase", "before"},
+		},
+		{
+			name:      "prepared",
+			prepared:  true,
+			wantCalls: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			exprs := compileCalls(t, source, tt.prepared)
+			root, err := insaneJSON.DecodeString(`{"key":"a-b"}`)
+			require.NoError(t, err)
+			defer insaneJSON.Release(root)
+			target := runtime.NewRootTarget(root, "test", nil)
+			ctx := &recordingCallContext{Context: runtime.NewContext(target, stdlib.GetRegistry())}
+
+			for _, expr := range exprs {
+				_, err := expr.Eval(ctx)
+				require.NoError(t, err)
+			}
+			require.JSONEq(t, `{"key":"a-b","fields":{"A-B":"A-B"},"local":{"a":true}}`, root.EncodeToString())
+			require.Equal(t, tt.wantCalls, ctx.calls)
+		})
+	}
+}
+
 func TestPrepareValidationCompatibility(t *testing.T) {
-	tests := []struct {
+	type testCase struct {
 		name   string
 		source string
 		err    string
-	}{
+	}
+	tests := []testCase{
 		{
 			name:   "missing argument",
 			source: `before("x")`,
@@ -546,6 +593,21 @@ func TestPrepareValidationCompatibility(t *testing.T) {
 			name:   "unknown function in delete index",
 			source: `del .items[unknown()]`,
 			err:    `unknown function "unknown"`,
+		},
+		{
+			name:   "unknown function in event assignment index",
+			source: `.items[unknown()] = 1`,
+			err:    `unknown function "unknown"`,
+		},
+		{
+			name:   "invalid arguments in local assignment index",
+			source: `fields[upcase()] = 1`,
+			err:    `missing required argument "value"`,
+		},
+		{
+			name:   "invalid assignment value precedes invalid index",
+			source: `.fields[unknown_index()] = unknown_value()`,
+			err:    `unknown function "unknown_value"`,
 		},
 	}
 

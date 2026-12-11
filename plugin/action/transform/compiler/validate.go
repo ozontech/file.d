@@ -79,6 +79,7 @@ func (v *validator) validateExpr(expr core.Expr) error {
 		// Folding the right-hand side keeps `table = { ... }` at the top of a
 		// program from rebuilding the object on every event.
 		e.Value = tryFold(e.Value)
+		return v.validateExpr(e.Target)
 	case *core.IndexExpr:
 		if err := v.validateExpr(e.Object); err != nil {
 			return err
