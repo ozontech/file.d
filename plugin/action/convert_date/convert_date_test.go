@@ -10,6 +10,10 @@ import (
 	"github.com/ozontech/file.d/test"
 	"github.com/ozontech/file.d/xtime"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestConvert(t *testing.T) {
@@ -214,4 +218,28 @@ func TestConvertOutputIsUTC(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestInvalidFallbackSourceTimeZoneFallsBackToUTC(t *testing.T) {
+	r := require.New(t)
+	core, observed := observer.New(zapcore.WarnLevel)
+	lg := zap.New(core)
+
+	config := &Config{
+		SourceFormats:          []string{"nginx_errorlog"},
+		FallbackSourceTimeZone: "Invalid/Time_Zone",
+		TargetFormat:           xtime.UnixTime,
+	}
+	test.NewConfig(config, nil)
+
+	p := &Plugin{}
+	p.Start(config, &pipeline.ActionPluginParams{
+		PluginDefaultParams: pipeline.PluginDefaultParams{PipelineName: "test_pipeline"},
+		Logger:              lg.Sugar(),
+	})
+
+	r.Equal(time.UTC, config.FallbackSourceTimeZone_)
+
+	warnings := observed.FilterMessageSnippet("can't load fallback source time zone")
+	r.Equal(1, warnings.Len())
 }
