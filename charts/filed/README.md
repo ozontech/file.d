@@ -45,6 +45,40 @@ curl -X GET "http://localhost:9201/web-logs-filed/_search/?size=10" -H 'Content-
 }'
 ```
 
+## Probes
+
+The chart configures Kubernetes startup, readiness, and liveness probes for the
+File.d container. All probes hit the admin HTTP server (port `metrics` = 9000):
+
+- `startupProbe` checks `/ready` and succeeds only after all pipelines and their
+  plugins have been initialized.
+- `readinessProbe` checks `/ready` and reflects whether File.d is ready to accept events.
+- `livenessProbe` checks `/live` and reflects whether the process is alive.
+
+| Parameter | Probe | Default | Description |
+|-----------|-------|---------|-------------|
+| `startupProbe.enabled` | startup | `true` | Enable or disable the startup probe |
+| `startupProbe.httpGet.path` | startup | `/ready` | HTTP path to probe |
+| `startupProbe.httpGet.port` | startup | `metrics` | Named container port to probe |
+| `startupProbe.periodSeconds` | startup | `10` | How often to perform the probe |
+| `startupProbe.timeoutSeconds` | startup | `3` | Probe timeout |
+| `startupProbe.failureThreshold` | startup | `30` | Consecutive failures before the pod is restarted |
+| `startupProbe.successThreshold` | startup | `1` | Consecutive successes for the probe to be considered successful |
+| `readinessProbe.enabled` | readiness | `true` | Enable or disable the readiness probe |
+| `readinessProbe.httpGet.path` | readiness | `/ready` | HTTP path to probe |
+| `readinessProbe.httpGet.port` | readiness | `metrics` | Named container port to probe |
+| `readinessProbe.periodSeconds` | readiness | `10` | How often to perform the probe |
+| `readinessProbe.timeoutSeconds` | readiness | `3` | Probe timeout |
+| `readinessProbe.failureThreshold` | readiness | `3` | Consecutive failures before the pod is marked unready |
+| `readinessProbe.successThreshold` | readiness | `1` | Consecutive successes for the probe to be considered successful |
+| `livenessProbe.enabled` | liveness | `true` | Enable or disable the liveness probe |
+| `livenessProbe.httpGet.path` | liveness | `/live` | HTTP path to probe |
+| `livenessProbe.httpGet.port` | liveness | `metrics` | Named container port to probe |
+| `livenessProbe.periodSeconds` | liveness | `10` | How often to perform the probe |
+| `livenessProbe.timeoutSeconds` | liveness | `3` | Probe timeout |
+| `livenessProbe.failureThreshold` | liveness | `3` | Consecutive failures before the pod is restarted |
+| `livenessProbe.successThreshold` | liveness | `1` | Consecutive successes for the probe to be considered successful |
+
 ## TODO
 
 - [ ] export metrics

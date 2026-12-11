@@ -34,6 +34,7 @@ type FileD struct {
 	metricCtl  *metric.Ctl
 	stopChan   chan struct{}
 	shouldStop atomic.Bool
+	ready      atomic.Bool
 
 	// file_d metrics
 
@@ -61,6 +62,8 @@ func (f *FileD) Start() {
 	f.initMetrics()
 	f.startHTTP()
 	f.startPipelines()
+
+	f.ready.Store(true)
 }
 
 func (f *FileD) initMetrics() {
@@ -391,10 +394,18 @@ func (f *FileD) serveReady(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+
+	if !f.ready.Load() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
 	logger.Debug("ready OK")
 }
 
-func (f *FileD) serveLive(_ http.ResponseWriter, _ *http.Request) {
+func (f *FileD) serveLive(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
 	logger.Debug("live OK")
 }
 
