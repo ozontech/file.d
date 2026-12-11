@@ -85,7 +85,14 @@ func (v *validator) validateExpr(expr core.Expr) error {
 		if err := v.validateExpr(e.Object); err != nil {
 			return err
 		}
-		return v.validateExpr(e.Index)
+		if err := v.validateExpr(e.Index); err != nil {
+			return err
+		}
+		// Constant operator indices such as -1 can borrow the local's binding.
+		switch e.Index.(type) {
+		case *core.UnaryExpr, *core.BinaryExpr:
+			e.Index = tryFold(e.Index)
+		}
 	case *core.ArrayExpr:
 		for _, el := range e.Elements {
 			if err := v.validateExpr(el); err != nil {

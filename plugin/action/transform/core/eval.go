@@ -4,6 +4,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -255,8 +256,7 @@ func evalIndexAssign(ctx EvalContext, target *IndexExpr, value Value) error {
 			target.Object)
 	}
 
-	current, _ := ctx.GetVar(ident.Name)
-
+	current, owned := target.localBase(ctx, ident.Name)
 	idxVal, err := target.Index.Eval(ctx)
 	if err != nil {
 		return err
@@ -273,9 +273,11 @@ func evalIndexAssign(ctx EvalContext, target *IndexExpr, value Value) error {
 		if !ok {
 			return fmt.Errorf("index %d is out of bounds (len %d)", idx.V, len(arr.V))
 		}
-		newSlice := slices.Clone(arr.V)
-		newSlice[resolved] = value
-		ctx.SetVar(ident.Name, ArrayValue{V: newSlice})
+		if !owned {
+			arr.V = slices.Clone(arr.V)
+			ctx.SetOwnedVar(ident.Name, arr)
+		}
+		arr.V[resolved] = value
 		return nil
 
 	case StringValue:
@@ -284,23 +286,47 @@ func evalIndexAssign(ctx EvalContext, target *IndexExpr, value Value) error {
 		if !ok {
 			return fmt.Errorf("cannot use string index on %s", current.Kind())
 		}
-		newMap := make(map[string]Value, len(obj.V)+1)
-		for k, v := range obj.V {
-			newMap[k] = v
+		if !owned {
+			fields := make(map[string]Value, len(obj.V)+1)
+			maps.Copy(fields, obj.V)
+			obj.V = fields
+			ctx.SetOwnedVar(ident.Name, obj)
 		}
-		newMap[idx.V] = value
-		ctx.SetVar(ident.Name, ObjectValue{V: newMap})
+		obj.V[idx.V] = value
 		return nil
 	}
 
 	return fmt.Errorf("index must be integer or string, got %s", idxVal.Kind())
 }
 
+// Indexing only exposes a child. A more complex index can itself assign to or
+// retain the local, so publish the original base before evaluating that index.
+func (e *IndexExpr) localBase(ctx EvalContext, name string) (Value, bool) {
+	var v Value
+	var owned bool
+	switch e.Index.(type) {
+	case *IntLit, *StringLit, *ConstExpr, *IdentExpr:
+		v, owned = ctx.VarForIndex(name)
+	default:
+		v, _ = ctx.GetVar(name)
+	}
+	if v == nil {
+		return NullValue{}, false
+	}
+	return v, owned
+}
+
 // Eval resolves arr[n] and obj["key"] on local variables and call results.
 func (e *IndexExpr) Eval(ctx EvalContext) (Value, error) {
-	obj, err := e.Object.Eval(ctx)
-	if err != nil {
-		return NullValue{}, err
+	var obj Value
+	if ident, ok := e.Object.(*IdentExpr); ok {
+		obj, _ = e.localBase(ctx, ident.Name)
+	} else {
+		var err error
+		obj, err = e.Object.Eval(ctx)
+		if err != nil {
+			return NullValue{}, err
+		}
 	}
 
 	idx, err := e.Index.Eval(ctx)

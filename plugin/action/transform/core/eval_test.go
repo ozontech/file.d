@@ -106,10 +106,12 @@ func (c *mockContext) GetVar(name string) (Value, bool) {
 	v, ok := c.vars[name]
 	return v, ok
 }
-func (c *mockContext) SetVar(name string, val Value) { c.vars[name] = val }
-func (c *mockContext) DeleteVar(name string)         { delete(c.vars, name) }
-func (c *mockContext) GetTarget() Target             { return c.target }
-func (c *mockContext) CallState() *CallState         { return &c.calls }
+func (c *mockContext) SetVar(name string, val Value)         { c.vars[name] = val }
+func (c *mockContext) VarForIndex(name string) (Value, bool) { return c.vars[name], false }
+func (c *mockContext) SetOwnedVar(name string, val Value)    { c.SetVar(name, val) }
+func (c *mockContext) DeleteVar(name string)                 { delete(c.vars, name) }
+func (c *mockContext) GetTarget() Target                     { return c.target }
+func (c *mockContext) CallState() *CallState                 { return &c.calls }
 
 func (*mockContext) NewArrayLiteral(size int) []Value {
 	return make([]Value, size)

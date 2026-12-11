@@ -11,6 +11,11 @@ import (
 type EvalContext interface {
 	GetVar(string) (Value, bool)
 	SetVar(string, Value)
+	// VarForIndex borrows the binding without exposing its container. The bool
+	// reports whether the binding owns a private copy. GetVar publishes it.
+	VarForIndex(name string) (Value, bool)
+	// SetOwnedVar installs a new collection whose only reference is this binding.
+	SetOwnedVar(name string, value Value)
 	DeleteVar(string)
 	GetTarget() Target
 	CallFunc(pos Position, name string, positional []Value, named map[string]Value) (Value, error)

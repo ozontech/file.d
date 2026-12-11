@@ -1,6 +1,7 @@
 package transformbench
 
 import (
+	"fmt"
 	"maps"
 	"testing"
 
@@ -251,6 +252,53 @@ func transformRuntimeScenarios() []transformCallScenario {
 			`,
 			inputs: arrayInputs,
 		},
+	}
+	return append(scenarios, localWriteScenarios()...)
+}
+
+func localWriteScenarios() []transformCallScenario {
+	const arrayProgram = `
+		items = [0, 0, 0, 0, 0, 0, 0]
+		values = [1, 2, 3, 4, 5, 6, 7]
+		for i, value in values {
+			%s
+			items[i] = value
+		}
+		.out = items
+		.previous = previous
+	`
+	const objectProgram = `
+		present = {}
+		keys = ["message", "service", "host", "ci_job_id", "zone", "@lt", "event_message"]
+		for _, key in keys {
+			%s
+			present[key] = true
+		}
+		.out = present
+		.previous = previous
+	`
+	const array = `[1,2,3,4,5,6,7]`
+	const object = `{"message":true,"service":true,"host":true,"ci_job_id":true,"zone":true,"@lt":true,"event_message":true}`
+	const previousArray = `[1,2,3,4,5,6,0]`
+	const previousObject = `{"message":true,"service":true,"host":true,"ci_job_id":true,"zone":true,"@lt":true}`
+	scenario := func(name, program, savePrevious, output, previous string) transformCallScenario {
+		return transformCallScenario{
+			name:   name,
+			source: fmt.Sprintf(program, savePrevious),
+			inputs: []transformCallCase{
+				{
+					name:  "seven_writes",
+					input: `{}`,
+					want:  `{"out":` + output + `,"previous":` + previous + `}`,
+				},
+			},
+		}
+	}
+	scenarios := []transformCallScenario{
+		scenario("local_array_writes", arrayProgram, "", array, "null"),
+		scenario("local_array_writes_shared", arrayProgram, "previous = items", array, previousArray),
+		scenario("local_object_writes", objectProgram, "", object, "null"),
+		scenario("local_object_writes_shared", objectProgram, "previous = present", object, previousObject),
 	}
 	return scenarios
 }

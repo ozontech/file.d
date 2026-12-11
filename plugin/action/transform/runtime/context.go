@@ -21,7 +21,7 @@ const (
 type Context struct {
 	target        core.Target
 	registry      *stdlib.Registry
-	scope         map[string]core.Value
+	scope         map[string]localVariable
 	scopePeakSize int
 	calls         core.CallState
 
@@ -30,6 +30,11 @@ type Context struct {
 	objects     []map[string]core.Value
 	usedArrays  int
 	usedObjects int
+}
+
+type localVariable struct {
+	value core.Value
+	owned bool
 }
 
 func NewContext(target core.Target, registry *stdlib.Registry) *Context {
@@ -96,15 +101,33 @@ func (c *Context) NewObjectLiteral(size int) map[string]core.Value {
 }
 
 func (c *Context) GetVar(name string) (core.Value, bool) {
-	v, ok := c.scope[name]
-	return v, ok
+	local, ok := c.scope[name]
+	if local.owned {
+		// The caller may retain the value in another variable, call or loop.
+		local.owned = false
+		c.scope[name] = local
+	}
+	return local.value, ok
+}
+
+func (c *Context) VarForIndex(name string) (core.Value, bool) {
+	local := c.scope[name]
+	return local.value, local.owned
 }
 
 func (c *Context) SetVar(name string, value core.Value) {
+	c.setLocal(name, localVariable{value: value})
+}
+
+func (c *Context) SetOwnedVar(name string, value core.Value) {
+	c.setLocal(name, localVariable{value: value, owned: true})
+}
+
+func (c *Context) setLocal(name string, local localVariable) {
 	if c.scope == nil {
-		c.scope = make(map[string]core.Value)
+		c.scope = make(map[string]localVariable)
 	}
-	c.scope[name] = value
+	c.scope[name] = local
 	c.scopePeakSize = max(c.scopePeakSize, len(c.scope))
 }
 

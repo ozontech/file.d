@@ -253,7 +253,13 @@ func probePluginRetention(t *testing.T, rounds int) {
 		if .large { .nested = ` + deepCall + ` } else { .nested = trim_left(held, " ") }
 		.groups = parse_regex_all(held, r'x', limit: 1, group: 0)
 		.output = [{text: held}, .nested]
-		.finished = .marker
+		fields = {}
+		fields["payload"] = held
+		fields["marker"] = .marker
+		items = [null, null]
+		items[0] = fields
+		items[1] = fields["marker"]
+		.finished = items[1]
 	`
 	plugin := &transform.Plugin{}
 	plugin.Start(&transform.Config{Source: source}, &pipeline.ActionPluginParams{

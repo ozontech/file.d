@@ -124,7 +124,13 @@ func TestPluginStatesSharePreparedProgram(t *testing.T) {
 	const source = `
 		local = trim(.value, " ");
 		%local = local
-		.out = join([upcase(local), before(%local, "-")], ":")
+		fields = {}
+		fields.text = local
+		fields.meta = %local
+		parts = [null, null]
+		parts[0] = upcase(fields.text)
+		parts[1] = before(fields.meta, "-")
+		.out = join(parts, ":")
 		.parts = parse_regex_all(local, r'(\d+)', limit: 1, group: 1)
 	`
 	plugins := make([]*Plugin, 4)

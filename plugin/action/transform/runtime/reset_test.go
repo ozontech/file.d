@@ -37,7 +37,7 @@ func TestContextResetLazyScopeReuse(t *testing.T) {
 	assert.False(t, ok)
 
 	ctx.SetVar("next", core.IntegerValue{V: 2})
-	assert.Equal(t, core.IntegerValue{V: 2}, scope["next"], "small scopes should be reused")
+	assert.Equal(t, core.IntegerValue{V: 2}, scope["next"].value, "small scopes should be reused")
 	value, err := ctx.CallFunc(mockPosition{"2:1"}, "upcase", []core.Value{core.StringValue{V: "next"}}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, core.StringValue{V: "NEXT"}, value)

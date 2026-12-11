@@ -224,3 +224,143 @@ func TestCallFramesSharedProgramIndependentContexts(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalIndexWritesPreserveSnapshots(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name   string
+		source string
+		want   string
+		err    string
+	}
+	tests := []testCase{
+		{
+			name: "array shared after the first write",
+			source: `a = [10, 20]
+				a[0] = 11
+				b = a
+				a[1] = 21
+				a[0] = 12
+				b[1] = 22
+				.out = [a, b]`,
+			want: `{"out":[[12,21],[11,22]]}`,
+		},
+		{
+			name: "object stored in a nested literal",
+			source: `a = {}
+				a["k"] = 1
+				b = {items: [a]}
+				a["k"] = 2
+				.out = [a, b]`,
+			want: `{"out":[{"k":2},{"items":[{"k":1}]}]}`,
+		},
+		{
+			name: "lookup shares a folded table and a private default",
+			source: `table = {key: [0, 0]}
+				a = lookup("key", table)
+				a[0] = 1
+				b = lookup("missing", table, default: a)
+				a[1] = 2
+				.out = [table, a, b]`,
+			want: `{"out":[{"key":[0,0]},[1,2],[1,0]]}`,
+		},
+		{
+			name: "active loop sees the original elements",
+			source: `a = [10, 20]
+				a[0] = 11
+				seen = [null, null]
+				for i, item in a {
+					seen[i] = item
+					a[1] = 99
+				}
+				.out = [seen, a]`,
+			want: `{"out":[[11,20],[11,99]]}`,
+		},
+		{
+			name: "right hand side retains the old array",
+			source: `a = [0, 1]
+				a[0] = 2
+				a[1] = a
+				a[0] = 3
+				.out = [a[0], a[1][0]]`,
+			want: `{"out":[3,2]}`,
+		},
+		{
+			name: "right hand side rebinds the target before indexing",
+			source: `a = [0, 0]
+				a[0] = 1
+				a[0] = (a = [9, 10])[1]
+				.out = a`,
+			want: `{"out":[10,10]}`,
+		},
+		{
+			name: "index publishes an alias",
+			source: `a = [0, 0]
+				a[0] = 1
+				a[(b = a)[0]] = 9
+				.out = [a, b]`,
+			want: `{"out":[[1,9],[1,0]]}`,
+		},
+		{
+			name: "nested indexed write keeps the outer base",
+			source: `a = [0, 0]
+				a[1] = 7
+				a[(a[0] = 1)] = 9
+				.out = a`,
+			want: `{"out":[0,9]}`,
+		},
+		{
+			name: "read keeps its base while its index writes",
+			source: `a = [0, 0]
+				a[0] = 1
+				.read = a[(a[1] = 1)]
+				.out = a`,
+			want: `{"read":0,"out":[1,1]}`,
+		},
+		{
+			name:   "undefined target",
+			source: `missing[0] = 1`,
+			want:   `{}`,
+			err:    "cannot use integer index on null",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			checkPreparedCalls(t, tc.source, `{}`, tc.want, tc.err)
+		})
+	}
+}
+
+func TestLocalIndexWritesReusePrivateCopies(t *testing.T) {
+	t.Parallel()
+
+	ctx := runtime.NewContext(nil, stdlib.GetRegistry())
+	eval := func(source string) {
+		t.Helper()
+		for _, expr := range compileCalls(t, source, true) {
+			_, err := expr.Eval(ctx)
+			require.NoError(t, err)
+		}
+	}
+	eval(`a = [0, 0]
+		m = {}
+		a[0] = 10
+		m.first = 20`)
+	array, owned := ctx.VarForIndex("a")
+	require.True(t, owned)
+	object, owned := ctx.VarForIndex("m")
+	require.True(t, owned)
+	eval(`a[-1] = a[0] + 1
+		m.next = m.first + 1`)
+	require.Equal(t, core.IntegerValue{V: 11}, array.(core.ArrayValue).V[1])
+	require.Equal(t, core.IntegerValue{V: 21}, object.(core.ObjectValue).V["next"])
+
+	eval(`b = a
+		n = m
+		a[1] = 12
+		m.next = 22`)
+	require.Equal(t, core.IntegerValue{V: 11}, array.(core.ArrayValue).V[1])
+	require.Equal(t, core.IntegerValue{V: 21}, object.(core.ObjectValue).V["next"])
+}
