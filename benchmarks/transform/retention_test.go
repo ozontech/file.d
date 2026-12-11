@@ -252,7 +252,7 @@ func probePluginRetention(t *testing.T, rounds int) {
 		.ignored = .missing[held]
 		if .large { .nested = ` + deepCall + ` } else { .nested = trim_left(held, " ") }
 		.groups = parse_regex_all(held, r'x', limit: 1, group: 0)
-		.output = [held, .nested]
+		.output = [{text: held}, .nested]
 		.finished = .marker
 	`
 	plugin := &transform.Plugin{}
@@ -301,6 +301,9 @@ func runRetentionPluginEvent(t *testing.T, plugin *transform.Plugin, large bool)
 	if finished == nil || finished.AsString() != "ok" || output == nil || len(output.AsArray()) != 2 || nested == nil || len(nested.AsString()) != len(payload) {
 		t.Fatal("plugin did not complete the retention workload")
 	}
+	if text := output.AsArray()[0].Dig("text"); text == nil || len(text.AsString()) != len(payload) {
+		t.Fatal("object literal lost the payload")
+	}
 }
 
 func retentionRoot(t *testing.T, input string) *insaneJSON.Root {
@@ -316,24 +319,34 @@ func retentionFieldPath(name string) core.Path {
 	return core.Path{Segments: []core.Segment{core.FieldSeg(name)}}
 }
 
-func retentionMemStats() runtime.MemStats {
+type retentionStats struct {
+	heapAlloc   uint64
+	heapObjects uint64
+	totalAlloc  uint64
+}
+
+func retentionMemStats() retentionStats {
 	// Heap profiles can lag collection by two GC cycles. No events or roots
 	// remain in the caller's stack while these collections run.
 	runtime.GC()
 	runtime.GC()
 	var stats runtime.MemStats
 	runtime.ReadMemStats(&stats)
-	return stats
+	return retentionStats{
+		heapAlloc:   stats.HeapAlloc,
+		heapObjects: stats.HeapObjects,
+		totalAlloc:  stats.TotalAlloc,
+	}
 }
 
-func writeRetentionSnapshot(t *testing.T, phase string, previous runtime.MemStats) runtime.MemStats {
+func writeRetentionSnapshot(t *testing.T, phase string, previous retentionStats) retentionStats {
 	t.Helper()
 	stats := retentionMemStats()
 	path := filepath.Join(*retentionProfileDir, fmt.Sprintf("%s_%s_%s.heap", *retentionMode, *retentionWorkload, phase))
 	t.Logf("phase=%s heap_alloc_bytes=%d heap_objects=%d heap_alloc_delta_bytes=%d heap_objects_delta=%d total_alloc_delta_bytes=%d profile=%s",
-		phase, stats.HeapAlloc, stats.HeapObjects,
-		int64(stats.HeapAlloc)-int64(previous.HeapAlloc), int64(stats.HeapObjects)-int64(previous.HeapObjects),
-		stats.TotalAlloc-previous.TotalAlloc, path)
+		phase, stats.heapAlloc, stats.heapObjects,
+		int64(stats.heapAlloc)-int64(previous.heapAlloc), int64(stats.heapObjects)-int64(previous.heapObjects),
+		stats.totalAlloc-previous.totalAlloc, path)
 	file, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
