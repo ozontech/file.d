@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -268,16 +269,11 @@ func evalIndexAssign(ctx EvalContext, target *IndexExpr, value Value) error {
 		if !ok {
 			return fmt.Errorf("cannot use integer index on %s", current.Kind())
 		}
-		resolved := resolveIndex(int(idx.V), len(arr.V))
-		if resolved < 0 {
+		resolved, ok := resolveIndex(idx.V, len(arr.V))
+		if !ok {
 			return fmt.Errorf("index %d is out of bounds (len %d)", idx.V, len(arr.V))
 		}
-		newSlice := make([]Value, len(arr.V))
-		copy(newSlice, arr.V)
-		// Grow with nulls if the index exceeds the current length.
-		for len(newSlice) <= resolved {
-			newSlice = append(newSlice, NullValue{})
-		}
+		newSlice := slices.Clone(arr.V)
 		newSlice[resolved] = value
 		ctx.SetVar(ident.Name, ArrayValue{V: newSlice})
 		return nil
@@ -323,8 +319,8 @@ func evalIndex(pos Position, obj, idx Value) (Value, error) {
 			return NullValue{}, fmt.Errorf(
 				"%s: array index must be integer, got %s", pos, idx.Kind())
 		}
-		resolved := resolveIndex(int(i.V), len(o.V))
-		if resolved < 0 || resolved >= len(o.V) {
+		resolved, ok := resolveIndex(i.V, len(o.V))
+		if !ok {
 			return NullValue{}, nil
 		}
 		return o.V[resolved], nil
@@ -614,9 +610,9 @@ func cmpTimestamps(op string, l, r time.Time) bool {
 	return false
 }
 
-func resolveIndex(idx, length int) int {
+func resolveIndex(idx int64, length int) (int, bool) {
 	if idx < 0 {
-		idx = length + idx
+		idx += int64(length)
 	}
-	return idx
+	return int(idx), idx >= 0 && idx < int64(length)
 }

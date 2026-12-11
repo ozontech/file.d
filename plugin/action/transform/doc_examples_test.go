@@ -59,7 +59,7 @@ func TestDocExamplesCompile(t *testing.T) {
 		`del .user.password`,
 		// variables
 		"name = .user.name\nparts = parse_regex(.log, r'...')\n.out = name",
-		"x = parts.level\narr = [1]\narr[0] = 1\nobj = {}\nobj.key = \"value\"",
+		"parts = {}\nparts.level = \"info\"\narr = [10, 20]\narr[-1] = 30",
 		`a = b = 1`,
 		// operators
 		`.msg = "code is " + to_string(.code)`,

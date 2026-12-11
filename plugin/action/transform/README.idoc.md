@@ -66,14 +66,23 @@ parts = parse_regex(.log, r'...')  # keep a function result
 .out = name                       # write it back to the event
 ```
 
-Fields of object values are accessed with a dot or an index; both forms are
-assignable, and arrays grow with `null`s when assigned past their end:
+Use a dot or a string key to read or write an object field. Assigning to a
+new key adds the field. Array assignments replace an existing element.
 
 ```
-parts.level                   # same as parts["level"]
-arr[0] = 1
-obj.key = "value"
+parts = {}
+parts.level = "info"          # same as parts["level"] = "info"
+arr = [10, 20]
+arr[-1] = 30                  # arr is now [10, 30]
 ```
+
+For an array of length `n`, valid write indices satisfy `-n <= i < n`. A write
+outside this range stops the program for the current event. Reading a local
+array outside this range returns `null`.
+
+Programs that built arrays with `arr = []` followed by `arr[i] = value` need
+to create the elements first. For two slots, use `arr = [null, null]`, or put
+the values directly in the literal. The standard library has no `append` function.
 
 Member access dots follow the same rule as paths: `m.level` is member access,
 `m .level` is a compile error.

@@ -18,7 +18,7 @@ func TestUnpreparedTargetCallUsesCurrentRegistryAndEvent(t *testing.T) {
 	type testCase struct {
 		name     string
 		registry *stdlib.Registry
-		event    map[string]core.Value
+		event    string
 		want     bool
 		err      string
 	}
@@ -26,24 +26,26 @@ func TestUnpreparedTargetCallUsesCurrentRegistryAndEvent(t *testing.T) {
 		{
 			name:     "present null",
 			registry: stdlib.GetRegistry(),
-			event:    map[string]core.Value{"field": core.NullValue{}},
+			event:    `{"field":null}`,
 			want:     true,
 		},
 		{
 			name:     "different registry",
 			registry: &stdlib.Registry{},
+			event:    `{}`,
 			err:      `unknown function "exists"`,
 		},
 		{
 			name:     "missing field",
 			registry: stdlib.GetRegistry(),
+			event:    `{}`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			target := NewMapTarget()
-			target.event = tt.event
+			target, release := newTestTarget(t, tt.event, nil)
+			t.Cleanup(release)
 			ctx := NewContext(target, tt.registry)
 			result, err := expr.Eval(ctx)
 			if tt.err != "" {
@@ -64,7 +66,9 @@ func TestUnpreparedTargetCallValidatesPaths(t *testing.T) {
 		Name: "exists",
 		Args: []core.Argument{{Value: &core.StringLit{Value: "field"}}},
 	}
-	ctx := NewContext(NewMapTarget(), stdlib.GetRegistry())
+	target, release := newTestTarget(t, `{}`, nil)
+	t.Cleanup(release)
+	ctx := NewContext(target, stdlib.GetRegistry())
 	_, err := expr.Eval(ctx)
 	require.ErrorContains(t, err, `argument "path" must be a path`)
 }

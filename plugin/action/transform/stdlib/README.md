@@ -47,8 +47,7 @@ variables, with no mixed argument array or additional call-state storage.
 - Published executors and expressions are immutable and shared between workers.
   Never retain a target, context, event value, or per-call path in the executor.
   Obtain the target from each execution context. Writes use `Target` and its
-  ownership/copying rules. New target capabilities need matching `RootTarget`
-  and `MapTarget` implementations.
+  ownership/copying rules. Implement new target operations on `runtime.RootTarget`.
 
 When a `PreparedFunction` call has no attached executor, `runtime.Context.PlanCall`
 validates its arguments against the current registry and builds an executor for
@@ -63,6 +62,7 @@ directly for field operations.
 Add coverage to `TestRegisteredFunctionsPrepareCalls` or
 `TestRegisteredPreparedFunctions`. Together they cover the entire registry.
 Check results, defaults, invalid arguments, evaluation order and nested
-calls. Event operations also need both targets, prepared/unprepared execution,
-mutation failures, retained results and parallel execution of a shared program.
+calls. Test event operations on `runtime.RootTarget` with both prepared and
+unprepared calls. Cover mutation failures, retained results and parallel
+execution of a shared program.
 Compare relevant `Plugin.Do` benchmarks when changing how a call executes.

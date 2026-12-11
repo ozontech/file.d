@@ -3,8 +3,6 @@ package compiler
 import (
 	"testing"
 
-	"github.com/ozontech/file.d/plugin/action/transform/core"
-	"github.com/ozontech/file.d/plugin/action/transform/runtime"
 	"github.com/ozontech/file.d/plugin/action/transform/stdlib"
 	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/stretchr/testify/require"
@@ -295,67 +293,65 @@ func TestFieldOperations(t *testing.T) {
 			want:   `{}`,
 			err:    "path field name must not be empty",
 		},
+		{
+			name: "write existing local array elements and read past both ends",
+			source: `a = [10, 20]
+				b = a
+				a[-2] = 11
+				a[1] = 22
+				.result = [a, b, a[-3], a[2]]`,
+			input: `{}`,
+			want:  `{"result":[[11,22],[10,20],null,null]}`,
+		},
+		{
+			name: "write inside nested arrays after saving a snapshot",
+			source: `.saved = .items
+				.items[-2][-1] = 8
+				.items[1][0].added = 9`,
+			input: `{"items":[[1,2],[{},4]]}`,
+			want:  `{"items":[[1,8],[{"added":9},4]],"saved":[[1,2],[{},4]]}`,
+		},
+		{
+			name:   "reject the first index past the end",
+			source: `.items[2] = 9`,
+			input:  `{"items":[1,2]}`,
+			want:   `{"items":[1,2]}`,
+			err:    "index 2",
+		},
+		{
+			name:   "reject an intermediate index before the first element",
+			source: `.items[-3].added = 9`,
+			input:  `{"items":[{},{}]}`,
+			want:   `{"items":[{},{}]}`,
+			err:    "index -3",
+		},
+		{
+			name:   "reject a write into a nested empty array",
+			source: `.items[0][0] = 9`,
+			input:  `{"items":[[]]}`,
+			want:   `{"items":[[]]}`,
+			err:    "index 0",
+		},
+		{
+			name:   "reject an indexed write into an object",
+			source: `.items[0] = 9`,
+			input:  `{"items":{"keep":true}}`,
+			want:   `{"items":{"keep":true}}`,
+			err:    "index",
+		},
+		{
+			name:   "reject a large dynamic index",
+			source: `.items[.index] = 9`,
+			input:  `{"items":[1],"index":65536}`,
+			want:   `{"items":[1],"index":65536}`,
+			err:    "index 65536",
+		},
 	}
 
-	type executionMode struct {
-		name     string
-		prepared bool
-		mapBased bool
-	}
-	modes := []executionMode{
-		{
-			name: "json/general",
-		},
-		{
-			name:     "json/prepared",
-			prepared: true,
-		},
-		{
-			name:     "map/general",
-			mapBased: true,
-		},
-		{
-			name:     "map/prepared",
-			prepared: true,
-			mapBased: true,
-		},
-	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			for _, mode := range modes {
-				t.Run(mode.name, func(t *testing.T) {
-					exprs := compileCalls(t, tc.source, mode.prepared)
-					for range 3 {
-						root, err := insaneJSON.DecodeString(tc.input)
-						require.NoError(t, err)
-						t.Cleanup(func() { insaneJSON.Release(root) })
-						var target core.Target = runtime.NewRootTarget(root, "test", nil)
-						if mode.mapBased {
-							event := core.JsonNodeToValue(root.Node).(core.ObjectValue)
-							target = runtime.NewMapTargetFrom(event.V)
-						}
-						ctx := runtime.NewContext(target, stdlib.GetRegistry())
-						for _, expr := range exprs {
-							_, err = expr.Eval(ctx)
-							if err != nil {
-								break
-							}
-						}
-						if tc.err == "" {
-							require.NoError(t, err)
-						} else {
-							require.ErrorContains(t, err, tc.err)
-						}
-						want, err := insaneJSON.DecodeString(tc.want)
-						require.NoError(t, err)
-						t.Cleanup(func() { insaneJSON.Release(want) })
-						got, err := target.Get(core.Path{})
-						require.NoError(t, err)
-						require.Equal(t, core.JsonNodeToValue(want.Node), got)
-					}
-				})
-			}
+			checkPreparedCalls(t, tc.source, tc.input, tc.want, tc.err)
 		})
 	}
 }

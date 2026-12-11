@@ -36,7 +36,8 @@ type Target interface {
 	// Get retrieves the value at path.
 	Get(path Path) (Value, error)
 
-	// Set writes value at path, creating missing nodes as needed.
+	// Set writes value at path, creating missing object fields as needed.
+	// Array indices must refer to existing elements.
 	Set(path Path, value Value) error
 
 	// Delete removes the node at path. No-op when the path does not exist.

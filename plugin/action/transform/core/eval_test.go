@@ -479,7 +479,7 @@ func TestEvalAssignExpr(t *testing.T) {
 	iL := func(v int64) Expr { return &IntLit{Node: n(), Value: v} }
 	sL := func(v string) Expr { return &StringLit{Node: n(), Value: v} }
 
-	tests := []struct {
+	type testCase struct {
 		name      string
 		vars      map[string]Value
 		target    Expr
@@ -488,7 +488,8 @@ func TestEvalAssignExpr(t *testing.T) {
 		wantErr   string
 		wantVars  map[string]Value // exact ctx variables afterwards
 		wantStore map[string]Value // exact mock target contents afterwards
-	}{
+	}
+	tests := []testCase{
 		{
 			name:     "to_ident",
 			target:   ident("x"),
@@ -520,19 +521,36 @@ func TestEvalAssignExpr(t *testing.T) {
 			wantVars: map[string]Value{"arr": arr(num(1), num(2), num(77))},
 		},
 		{
-			name:     "to_array_grow_with_nulls",
+			name:     "to_array_past_end",
 			vars:     map[string]Value{"arr": arr(num(1))},
 			target:   index(ident("arr"), iL(3)),
 			value:    iL(9),
-			want:     num(9),
-			wantVars: map[string]Value{"arr": arr(num(1), NullValue{}, NullValue{}, num(9))},
+			wantErr:  "index 3 is out of bounds (len 1)",
+			wantVars: map[string]Value{"arr": arr(num(1))},
 		},
 		{
-			name:    "to_array_out_of_bounds_err",
-			vars:    map[string]Value{"arr": arr(num(1))},
-			target:  index(ident("arr"), iL(-5)),
-			value:   iL(99),
-			wantErr: "out of bounds",
+			name:     "to_array_before_first",
+			vars:     map[string]Value{"arr": arr(num(1), num(2))},
+			target:   index(ident("arr"), iL(-3)),
+			value:    iL(99),
+			wantErr:  "index -3 is out of bounds (len 2)",
+			wantVars: map[string]Value{"arr": arr(num(1), num(2))},
+		},
+		{
+			name:     "to_empty_array",
+			vars:     map[string]Value{"arr": arr()},
+			target:   index(ident("arr"), iL(0)),
+			value:    iL(99),
+			wantErr:  "index 0 is out of bounds (len 0)",
+			wantVars: map[string]Value{"arr": arr()},
+		},
+		{
+			name:     "to_array_large_index",
+			vars:     map[string]Value{"arr": arr(num(1))},
+			target:   index(ident("arr"), iL(65536)),
+			value:    iL(99),
+			wantErr:  "index 65536 is out of bounds (len 1)",
+			wantVars: map[string]Value{"arr": arr(num(1))},
 		},
 		{
 			name:   "to_object_key",
@@ -564,12 +582,12 @@ func TestEvalAssignExpr(t *testing.T) {
 			expr := &AssignExpr{Node: n(), Target: tt.target, Value: tt.value}
 			got, err := expr.Eval(ctx)
 			if tt.wantErr != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.wantErr)
-				return
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Equal(t, NullValue{}, got)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, got)
 			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
 			if tt.wantVars != nil {
 				assert.Equal(t, tt.wantVars, ctx.vars)
 			}

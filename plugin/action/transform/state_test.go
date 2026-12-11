@@ -41,6 +41,14 @@ func TestPluginStateIsolationAfterReturn(t *testing.T) {
 			`,
 		},
 		{
+			name: "out of bounds array write",
+			ending: `
+				items = [10, 20]
+				items[2] = 99
+				.finished = true
+			`,
+		},
+		{
 			name: "abort",
 			ending: `
 				abort
