@@ -222,6 +222,26 @@ func (p *Plugin) readResponseBody(r io.Reader) ([]byte, error) {
 	return body, nil
 }
 
+func (p *Plugin) handleOversizedResponseBody(address string, err error, extra ...zap.Field) error {
+	fields := append([]zap.Field{
+		zap.String("address", address),
+		zap.String("method", p.config.Method),
+	}, extra...)
+
+	switch p.config.MaxResponseBodySizeAction {
+	case maxResponseBodySizeActionSkip:
+		p.logger.Warn("skipping oversized http response body", fields...)
+	case maxResponseBodySizeActionTruncate:
+		p.logger.Warn("truncating oversized http response body", fields...)
+	default:
+		p.logger.Error("http response body exceeds max_response_body_size", fields...)
+		p.requestsMetric.WithLabelValues("error").Inc()
+		return backoff.Permanent(err)
+	}
+
+	return nil
+}
+
 func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	// Reset backoff strategy for new attempt
 	p.backoffStrategy.Reset()
@@ -316,7 +336,8 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 		statusCode := resp.StatusCode
 		if !slices.Contains(successCodes, statusCode) {
 			body, readErr := p.readResponseBody(resp.Body)
-			if readErr != nil && !errors.Is(readErr, errResponseBodyTooLarge) {
+			oversized := errors.Is(readErr, errResponseBodyTooLarge)
+			if readErr != nil && !oversized {
 				p.logger.Error("failed to read http response body",
 					zap.String("address", address),
 					zap.String("method", p.config.Method),
@@ -326,19 +347,33 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 				return readErr
 			}
 
+			if oversized {
+				if p.config.MaxResponseBodySizeAction == maxResponseBodySizeActionSkip {
+					body = nil
+				}
+				if perr := p.handleOversizedResponseBody(address, readErr, zap.Int("status_code", statusCode)); perr != nil {
+					return perr
+				}
+			}
+
 			p.logger.Error("http request returned non-success status code",
 				zap.String("address", address),
 				zap.String("method", p.config.Method),
 				zap.Int("status_code", statusCode),
 			)
-			p.logger.Debug("error response body",
-				zap.Any("request", params),
-				zap.ByteString("response", body),
-			)
+			if body != nil {
+				p.logger.Debug("error response body",
+					zap.Any("request", params),
+					zap.ByteString("response", body),
+				)
+			}
 
 			p.requestsMetric.WithLabelValues("not_success").Inc()
 
 			err := fmt.Errorf("non-success status code: %d", statusCode)
+			if oversized {
+				return backoff.Permanent(err)
+			}
 			return err
 		}
 
@@ -355,26 +390,12 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 			}
 
 			if errors.Is(err, errResponseBodyTooLarge) {
-				switch p.config.MaxResponseBodySizeAction {
-				case maxResponseBodySizeActionSkip:
-					p.logger.Warn("skipping oversized http response body",
-						zap.String("address", address),
-						zap.String("method", p.config.Method),
-					)
+				if perr := p.handleOversizedResponseBody(address, err); perr != nil {
+					return perr
+				}
+				if p.config.MaxResponseBodySizeAction == maxResponseBodySizeActionSkip {
 					p.requestsMetric.WithLabelValues("success").Inc()
 					return nil
-				case maxResponseBodySizeActionTruncate:
-					p.logger.Warn("truncating oversized http response body",
-						zap.String("address", address),
-						zap.String("method", p.config.Method),
-					)
-				default:
-					p.logger.Error("http response body exceeds max_response_body_size",
-						zap.String("address", address),
-						zap.String("method", p.config.Method),
-					)
-					p.requestsMetric.WithLabelValues("error").Inc()
-					return backoff.Permanent(err)
 				}
 			}
 
@@ -395,20 +416,8 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 			}
 			if maxSize > 0 && n > maxSize {
 				err = fmt.Errorf("%w: got at least %d bytes", errResponseBodyTooLarge, n)
-				switch p.config.MaxResponseBodySizeAction {
-				case maxResponseBodySizeActionSkip:
-					p.logger.Warn("skipping oversized http response body",
-						zap.String("address", address),
-						zap.String("method", p.config.Method),
-					)
-				case maxResponseBodySizeActionTruncate:
-					p.logger.Warn("truncating oversized http response body",
-						zap.String("address", address),
-						zap.String("method", p.config.Method),
-					)
-				default:
-					p.requestsMetric.WithLabelValues("error").Inc()
-					return backoff.Permanent(err)
+				if perr := p.handleOversizedResponseBody(address, err); perr != nil {
+					return perr
 				}
 			}
 		}

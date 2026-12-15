@@ -506,6 +506,67 @@ func TestDo_ResponseBodyTooLargeSkip(t *testing.T) {
 	mu.Unlock()
 }
 
+func TestDo_NonSuccessStatusCodeOversizedBodyIsNotRetried(t *testing.T) {
+	tests := []struct {
+		name   string
+		action string
+	}{
+		{
+			name:   maxResponseBodySizeActionFail,
+			action: maxResponseBodySizeActionFail,
+		},
+		{
+			name:   maxResponseBodySizeActionTruncate,
+			action: maxResponseBodySizeActionTruncate,
+		},
+		{
+			name:   maxResponseBodySizeActionSkip,
+			action: maxResponseBodySizeActionSkip,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			requests := 0
+
+			server, addr := startTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				requests++
+				mu.Unlock()
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("too large"))
+			}))
+			defer server.Close()
+			require.NoError(t, waitForServer(addr))
+
+			mu.Lock()
+			requests = 0
+			mu.Unlock()
+
+			p := makeTestPlugin(t, &Config{
+				Address:                   addr,
+				Method:                    "GET",
+				ContentType:               "application/json",
+				SuccessCodes:              []int{200},
+				Timeout:                   cfg.Duration("5s"),
+				Retention:                 cfg.Duration("1ms"),
+				Retry:                     3,
+				MaxResponseBodySize:       "1 B",
+				MaxResponseBodySizeAction: tt.action,
+			})
+
+			event := makeEvent(t, `{"foo":"bar"}`)
+			result := p.Do(event)
+			assert.Equal(t, pipeline.ActionPass, result)
+
+			mu.Lock()
+			assert.Equal(t, 1, requests, "oversized non-success response must not be retried")
+			mu.Unlock()
+		})
+	}
+}
+
 func TestDo_MultipleSuccessCodes(t *testing.T) {
 	tests := []struct {
 		name       string
