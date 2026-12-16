@@ -1,6 +1,7 @@
 package file
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path"
@@ -14,7 +15,6 @@ import (
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 	"go.uber.org/zap"
-	"golang.org/x/net/context"
 )
 
 /*{ introduction
@@ -196,10 +196,10 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) {
 
 	outBuf := data.outBuf[:0]
 
-	for _, event := range batch.Events {
+	batch.ForEach(func(event *pipeline.Event) {
 		outBuf, _ = event.Encode(outBuf)
 		outBuf = append(outBuf, byte('\n'))
-	}
+	})
 	data.outBuf = outBuf
 
 	p.write(outBuf)

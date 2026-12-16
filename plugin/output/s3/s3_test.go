@@ -2,17 +2,18 @@ package s3
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/minio/minio-go"
-	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/plugin/input/fake"
@@ -21,16 +22,21 @@ import (
 	"github.com/ozontech/file.d/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
-	"go.uber.org/atomic"
-	"golang.org/x/net/context"
+	"go.uber.org/zap"
 )
 
 const targetFile = "filetests/log.log"
 
 var (
 	dir, _   = filepath.Split(targetFile)
-	fileName atomic.String
+	fileName atomic.Value // stores string
 )
+
+func init() {
+	// atomic.Value returns nil until the first Store, so make Load().(string) safe
+	// even if no test stored a file name yet.
+	fileName.Store("")
+}
 
 func testFactory(objStoreF objStoreFactory) (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &testS3Plugin{objStoreF: objStoreF}, &Config{}
@@ -56,7 +62,7 @@ func fPutObjectOk(ctx context.Context, bucketName, objectName, filePath string, 
 		}
 	}
 	fileName.Store(fmt.Sprintf("%s/%s", bucketName, "mockLog.txt"))
-	f, err := os.OpenFile(fileName.Load(), os.O_CREATE|os.O_APPEND|os.O_RDWR, os.FileMode(0o777))
+	f, err := os.OpenFile(fileName.Load().(string), os.O_CREATE|os.O_APPEND|os.O_RDWR, os.FileMode(0o777))
 
 	if err != nil {
 		logger.Panicf("could not open or create f: %s, error: %s", fileName.Load(), err.Error())
@@ -64,7 +70,7 @@ func fPutObjectOk(ctx context.Context, bucketName, objectName, filePath string, 
 	defer f.Close()
 
 	if _, err := f.WriteString(fmt.Sprintf("%s | from '%s' to b: `%s` as obj: `%s`\n", time.Now().String(), filePath, bucketName, objectName)); err != nil {
-		return 0, fmt.Errorf(err.Error())
+		return 0, fmt.Errorf("%s", err.Error())
 	}
 
 	return 1, nil
@@ -87,13 +93,13 @@ func (put *putWithErr) fPutObjectErr(ctx context.Context, bucketName, objectName
 		}
 
 		fileName.Store(fmt.Sprintf("%s/%s", bucketName, "mockLog.txt"))
-		f, err := os.OpenFile(fileName.Load(), os.O_CREATE|os.O_APPEND|os.O_RDWR, os.FileMode(0o777))
+		f, err := os.OpenFile(fileName.Load().(string), os.O_CREATE|os.O_APPEND|os.O_RDWR, os.FileMode(0o777))
 		if err != nil {
 			logger.Panicf("could not open or create file: %s, error: %s", fileName, err.Error())
 		}
 
 		if _, err := f.WriteString(fmt.Sprintf("%s | from '%s' to b: `%s` as obj: `%s`\n", time.Now().String(), filePath, bucketName, objectName)); err != nil {
-			return 0, fmt.Errorf(err.Error())
+			return 0, fmt.Errorf("%s", err.Error())
 		}
 		return 1, nil
 	default:
@@ -159,9 +165,7 @@ func TestStart(t *testing.T) {
 	defer test.ClearDir(t, dir)
 	test.ClearDir(t, config.DefaultBucket)
 	defer test.ClearDir(t, config.DefaultBucket)
-
-	err := cfg.Parse(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
-	assert.NoError(t, err)
+	test.NewConfig(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
 
 	p := newPipeline(t, config, func(cfg *Config) (ObjectStoreClient, map[string]ObjectStoreClient, error) {
 		return s3MockClient, map[string]ObjectStoreClient{
@@ -174,7 +178,7 @@ func TestStart(t *testing.T) {
 
 	test.SendPack(t, p, tests.firstPack)
 	time.Sleep(time.Second)
-	size1 := test.CheckNotZero(t, fileName.Load(), "s3 data is missed after first pack")
+	size1 := test.CheckNotZero(t, fileName.Load().(string), "s3 data is missed after first pack")
 
 	// check deletion upload log files
 	match := test.GetMatches(t, pattern)
@@ -190,7 +194,7 @@ func TestStart(t *testing.T) {
 	assert.Equal(t, 1, len(match))
 	test.CheckZero(t, match[0], "log file is not empty")
 
-	size2 := test.CheckNotZero(t, fileName.Load(), "s3 data missed after second pack")
+	size2 := test.CheckNotZero(t, fileName.Load().(string), "s3 data missed after second pack")
 	assert.True(t, size2 > size1)
 
 	// failed during writing
@@ -338,9 +342,7 @@ func TestStartWithMultiBuckets(t *testing.T) {
 	defer test.ClearDir(t, buckets[2])
 	test.ClearDir(t, dynamicBucket)
 	defer test.ClearDir(t, dynamicBucket)
-
-	err := cfg.Parse(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
-	assert.NoError(t, err)
+	test.NewConfig(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
 
 	p := newPipeline(t, config, func(cfg *Config) (ObjectStoreClient, map[string]ObjectStoreClient, error) {
 		return s3MockClient, map[string]ObjectStoreClient{
@@ -356,7 +358,7 @@ func TestStartWithMultiBuckets(t *testing.T) {
 
 	test.SendPack(t, p, tests.firstPack)
 	time.Sleep(time.Second)
-	size1 := test.CheckNotZero(t, fileName.Load(), "s3 data is missed after first pack")
+	size1 := test.CheckNotZero(t, fileName.Load().(string), "s3 data is missed after first pack")
 
 	// check deletion upload log files
 	for _, pattern := range patterns {
@@ -376,7 +378,7 @@ func TestStartWithMultiBuckets(t *testing.T) {
 		test.CheckZero(t, match[0], "log file is not empty")
 	}
 
-	size2 := test.CheckNotZero(t, fileName.Load(), "s3 data missed after second pack")
+	size2 := test.CheckNotZero(t, fileName.Load().(string), "s3 data missed after second pack")
 	assert.True(t, size2 > size1)
 
 	// failed during writing
@@ -398,13 +400,19 @@ func newPipeline(t *testing.T, configOutput *Config, objStoreF objStoreFactory) 
 		Capacity:            4096,
 		MaintenanceInterval: time.Second * 10,
 		// MaintenanceInterval: time.Second * 100000,
-		AntispamThreshold: 0,
-		AvgEventSize:      2048,
-		StreamField:       "stream",
-		Decoder:           "json",
+		Antispam: pipeline.AntispamSettings{
+			Threshold: pipeline.DefaultAntispamThreshold,
+		},
+		AvgEventSize: 2048,
+		StreamField:  "stream",
+		Decoder:      "json",
+		Metric: &pipeline.MetricSettings{
+			HoldDuration:        pipeline.DefaultMetricHoldDuration,
+			MaxLabelValueLength: pipeline.DefaultMetricMaxLabelValueLength,
+		},
 	}
 
-	p := pipeline.New("test_pipeline", settings, prometheus.NewRegistry())
+	p := pipeline.New("test_pipeline", settings, prometheus.NewRegistry(), zap.NewNop())
 	p.DisableParallelism()
 	p.EnableEventLog()
 
@@ -451,9 +459,8 @@ func TestStartPanic(t *testing.T) {
 	defer test.ClearDir(t, dir)
 	test.ClearDir(t, config.DefaultBucket)
 	defer test.ClearDir(t, config.DefaultBucket)
+	test.NewConfig(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
 
-	err := cfg.Parse(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
-	assert.NoError(t, err)
 	p := newPipeline(t, config, func(cfg *Config) (ObjectStoreClient, map[string]ObjectStoreClient, error) {
 		return nil, nil, nil
 	})
@@ -530,8 +537,7 @@ func TestStartWithSendProblems(t *testing.T) {
 	defer test.ClearDir(t, dir)
 	test.ClearDir(t, fmt.Sprintf("%s/", config.DefaultBucket))
 	defer test.ClearDir(t, config.DefaultBucket)
-	err := cfg.Parse(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
-	assert.NoError(t, err)
+	test.NewConfig(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
 	p := newPipeline(t, config, func(cfg *Config) (ObjectStoreClient, map[string]ObjectStoreClient, error) {
 		return s3MockClient, map[string]ObjectStoreClient{
 			bucketName: s3MockClient,
@@ -611,8 +617,8 @@ func TestStartWithSendProblems(t *testing.T) {
 	test.CheckZero(t, matches[0], "log file is not empty after restart sending")
 
 	// check mock file is not empty and contains more than 3 raws
-	test.CheckNotZero(t, fileName.Load(), "s3 file is empty")
-	f, err := os.Open(fileName.Load())
+	test.CheckNotZero(t, fileName.Load().(string), "s3 file is empty")
+	f, err := os.Open(fileName.Load().(string))
 
 	assert.NoError(t, err)
 	defer f.Close()
@@ -626,6 +632,6 @@ func TestStartWithSendProblems(t *testing.T) {
 }
 
 func isNoSentToS3() bool {
-	_, err := os.Stat(fileName.Load())
+	_, err := os.Stat(fileName.Load().(string))
 	return err != nil && os.IsNotExist(err)
 }

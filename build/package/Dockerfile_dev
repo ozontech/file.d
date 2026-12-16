@@ -1,5 +1,7 @@
+ARG APP_IMAGE=ubuntu:latest
+
 # Build
-FROM --platform=$BUILDPLATFORM golang:1.21-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.1-alpine AS build
 
 ARG VERSION
 ARG BUILD_TIME
@@ -15,6 +17,7 @@ COPY . .
 ENV CGO_ENABLED 0
 ENV GOOS linux
 ENV GOARCH amd64
+# ENV GOEXPERIMENT greenteagc
 
 RUN go build -trimpath \
     -pgo default.pgo \
@@ -22,10 +25,49 @@ RUN go build -trimpath \
     -o file.d ./cmd/file.d
 
 # Deploy
-FROM ubuntu:20.04
+FROM $APP_IMAGE
 
-RUN apt update
-RUN apt install systemd strace tcpdump traceroute telnet iotop curl jq iputils-ping htop -y
+# Install packages based on distribution
+RUN if [ -f /etc/debian_version ]; then \
+        apt-get update && apt-get install -y \
+        systemd \
+        strace \
+        tcpdump \
+        traceroute \
+        telnet \
+        iotop \
+        curl \
+        jq \
+        iputils-ping \
+        htop \
+        && rm -rf /var/lib/apt/lists/* \
+        && apt-get clean; \
+    elif [ -f /etc/redhat-release ]; then \
+        dnf update -y && dnf install -y \
+        systemd \
+        strace \
+        tcpdump \
+        traceroute \
+        telnet \
+        iotop \
+        jq \
+        iputils \
+        && dnf clean all; \
+    elif [ -f /etc/alpine-release ]; then \
+        apk update && apk add --no-cache \
+        strace \
+        tcpdump \
+        traceroute \
+        inetutils-telnet \
+        iotop \
+        curl \
+        jq \
+        htop \
+        procps \
+        iputils \
+        && rm -rf /var/cache/apk/*; \
+    fi
+
 
 WORKDIR /file.d
 

@@ -2,18 +2,22 @@ package k8s
 
 import (
 	"net/http"
+	"sync/atomic"
 
+	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/decoder"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/plugin/input/file"
+	"github.com/ozontech/file.d/plugin/input/k8s/meta"
 
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
 /*{ introduction
 It reads Kubernetes logs and also adds pod meta-information. Also, it joins split logs into a single event.
+
+We recommend using the [Helm-chart](/charts/filed/README.md) for running in Kubernetes
 
 Source log file should be named in the following format:<br> `[pod-name]_[namespace]_[container-name]-[container-id].log`
 
@@ -40,6 +44,22 @@ pipelines:
         persistence_mode: sync
         read_buffer_size: 2048
 ```
+
+To allow the plugin to access the necessary Kubernetes resources, you need to create a ClusterRole that grants permissions to read pod and node information.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: filed-pod-watcher
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get"]
+```
 }*/
 
 type Plugin struct {
@@ -59,6 +79,11 @@ type Config struct {
 	// > Docker splits long logs by 16kb chunks. The plugin joins them back, but if an event is longer than this value in bytes, it will be split after all.
 	// > > Due to the optimization process it's not a strict rule. Events may be split even if they won't exceed the limit.
 	SplitEventSize int `json:"split_event_size" default:"1000000"` // *
+
+	// > @3@4@5@6
+	// >
+	// > How many entries for deleted pods should be stored in the cache
+	DeletedPodsCacheSize int `json:"deleted_pods_cache_size" default:"10000"` // *
 
 	// > @3@4@5@6
 	// >
@@ -92,6 +117,44 @@ type Config struct {
 	// >
 	// > Under the hood this plugin uses [file plugin](/plugin/input/file/README.md) to collect logs from files. So you can change any [file plugin](/plugin/input/file/README.md) config parameter using `file_config` section. Check out an example.
 	FileConfig file.Config `json:"file_config" child:"true"` // *
+
+	// > @3@4@5@6
+	// >
+	// > K8sMeta params
+	// >
+	// > Add meta information to an event (look at Meta params)
+	// > Use [go-template](https://pkg.go.dev/text/template) syntax
+	// >
+	// > Built-in meta params
+	// >
+	// > `k8s_pod`: `{{ .pod_name }}`
+	// >
+	// > `k8s_namespace`: `{{ .namespace_name }}`
+	// >
+	// > `k8s_container`: `{{ .container }}`
+	// >
+	// > `k8s_container_id`: `{{ .container_id }}`
+	// >
+	// > Example: ```component: '{{ index .pod.Labels "component" | default .k8s_container }}'```
+	K8sMeta cfg.MetaTemplates `json:"meta"` // *
+
+	// > @3@4@5@6
+	// >
+	// > The filename to store current k8s pod metadata.
+	// >
+	// > Metadata contains:
+	// > * PodMeta `map[Namespace]map[PodName]map[ContainerID]*podMeta`, where `podMeta` is a wrapper for `corev1.Pod`
+	// > * CriType `string`
+	// > * NodeLabels `map[string]string`
+	// >
+	// > Metadata is saved once per gatherer `MaintenanceInterval` and is loaded only on initialization.
+	// >
+	// > If parameter is empty, the metadata won't be cached.
+	// >
+	// > > This feature is used to reuse metadata that we have already received, in particular if the kube-apiserver is unavailable.
+	// > >
+	// > > The plugin considers kube-apiserver to be unavailable from the moment the `SetWatchErrorHandler` handler is called until one of the `ResourceEventHandlerFuncs` handlers is called.
+	K8sMetaFile string `json:"meta_file" default:""` // *
 }
 
 var startCounter atomic.Int32
@@ -104,6 +167,7 @@ func init() {
 
 		Endpoints: map[string]func(http.ResponseWriter, *http.Request){
 			"reset": file.ResetterRegistryInstance.Reset,
+			"info":  file.InfoRegistryInstance.Info,
 		},
 	})
 	fd.DefaultPluginRegistry.RegisterAction(&pipeline.PluginStaticInfo{
@@ -126,20 +190,60 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	p.params = params
 	p.config = config.(*Config)
 
-	startCounter := startCounter.Inc()
+	startCounter := startCounter.Add(1)
 
 	if startCounter == 1 {
-		enableGatherer(p.logger)
+		meta.DeletedPodsCacheSize = p.config.DeletedPodsCacheSize
+		meta.MetaFileSaver = meta.NewMetaSaver(p.config.K8sMetaFile)
+		meta.EnableGatherer(p.logger)
 	}
 
-	if criType == "docker" {
+	if meta.MetaData.CriType == "docker" {
 		p.params.Controller.SuggestDecoder(decoder.JSON)
 	} else {
 		p.params.Controller.SuggestDecoder(decoder.CRI)
 	}
 
+	metaConfig := cfg.MetaTemplates{}
+	if p.config.K8sMeta != nil {
+		metaConfig = p.config.K8sMeta
+	}
+
+	fileMeta := cfg.MetaTemplates{}
+	if p.config.FileConfig.Meta != nil {
+		fileMeta = p.config.FileConfig.Meta
+	}
+
+	if !p.config.OnlyNode {
+		setBuiltInMeta(fileMeta)
+	}
+
+	for k, v := range metaConfig {
+		fileMeta[k] = v
+	}
+	p.config.FileConfig.Meta = fileMeta
+
 	p.fp.Start(&p.config.FileConfig, params)
 }
+
+func setBuiltInMeta(metaConfig cfg.MetaTemplates) {
+	metaConfig["k8s_pod"] = "{{ .pod_name }}"
+	metaConfig["k8s_namespace"] = "{{ .namespace }}"
+	metaConfig["k8s_container"] = "{{ .container_name }}"
+	metaConfig["k8s_container_id"] = "{{ .container_id }}"
+}
+
+/*{ meta-params
+**`pod_name`** - string
+
+**`namespace`** - string
+
+**`container_name`** - string
+
+**`container_id`** - string
+
+**`pod`** - k8s.io/api/core/v1.Pod
+}*/
 
 // Commit event.
 func (p *Plugin) Commit(event *pipeline.Event) {

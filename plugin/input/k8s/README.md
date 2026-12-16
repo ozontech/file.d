@@ -1,6 +1,8 @@
 # Kubernetes plugin
 It reads Kubernetes logs and also adds pod meta-information. Also, it joins split logs into a single event.
 
+We recommend using the [Helm-chart](/charts/filed/README.md) for running in Kubernetes
+
 Source log file should be named in the following format:<br> `[pod-name]_[namespace]_[container-name]-[container-id].log`
 
 E.g. `my_pod-1566485760-trtrq_my-namespace_my-container-4e0301b633eaa2bfdcafdeba59ba0c72a3815911a6a820bf273534b0f32d98e0.log`
@@ -27,11 +29,33 @@ pipelines:
         read_buffer_size: 2048
 ```
 
+To allow the plugin to access the necessary Kubernetes resources, you need to create a ClusterRole that grants permissions to read pod and node information.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: filed-pod-watcher
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get"]
+```
+
 ### Config params
 **`split_event_size`** *`int`* *`default=1000000`* 
 
 Docker splits long logs by 16kb chunks. The plugin joins them back, but if an event is longer than this value in bytes, it will be split after all.
 > Due to the optimization process it's not a strict rule. Events may be split even if they won't exceed the limit.
+
+<br>
+
+**`deleted_pods_cache_size`** *`int`* *`default=10000`* 
+
+How many entries for deleted pods should be stored in the cache
 
 <br>
 
@@ -71,5 +95,55 @@ Under the hood this plugin uses [file plugin](/plugin/input/file/README.md) to c
 
 <br>
 
+**`meta`** *`cfg.MetaTemplates`* 
 
+K8sMeta params
+
+Add meta information to an event (look at Meta params)
+Use [go-template](https://pkg.go.dev/text/template) syntax
+
+Built-in meta params
+
+`k8s_pod`: `{{ .pod_name }}`
+
+`k8s_namespace`: `{{ .namespace_name }}`
+
+`k8s_container`: `{{ .container }}`
+
+`k8s_container_id`: `{{ .container_id }}`
+
+Example: ```component: '{{ index .pod.Labels "component" | default .k8s_container }}'```
+
+<br>
+
+**`meta_file`** *`string`* 
+
+The filename to store current k8s pod metadata.
+
+Metadata contains:
+* PodMeta `map[Namespace]map[PodName]map[ContainerID]*podMeta`, where `podMeta` is a wrapper for `corev1.Pod`
+* CriType `string`
+* NodeLabels `map[string]string`
+
+Metadata is saved once per gatherer `MaintenanceInterval` and is loaded only on initialization.
+
+If parameter is empty, the metadata won't be cached.
+
+> This feature is used to reuse metadata that we have already received, in particular if the kube-apiserver is unavailable.
+>
+> The plugin considers kube-apiserver to be unavailable from the moment the `SetWatchErrorHandler` handler is called until one of the `ResourceEventHandlerFuncs` handlers is called.
+
+<br>
+
+
+### Meta params
+**`pod_name`** - string
+
+**`namespace`** - string
+
+**`container_name`** - string
+
+**`container_id`** - string
+
+**`pod`** - k8s.io/api/core/v1.Pod
 <br>*Generated using [__insane-doc__](https://github.com/vitkovskii/insane-doc)*

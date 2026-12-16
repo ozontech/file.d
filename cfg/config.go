@@ -3,23 +3,27 @@ package cfg
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bitly/go-simplejson"
 	"github.com/ozontech/file.d/logger"
-	"sigs.k8s.io/yaml"
+	"gopkg.in/yaml.v2"
+	k8s_yaml "sigs.k8s.io/yaml"
 )
 
 const trueValue = "true"
 
 type Config struct {
-	Vault     VaultConfig
+	Vault     *VaultConfig
 	Pipelines map[string]*PipelineConfig
 }
 
@@ -60,39 +64,75 @@ type PipelineConfig struct {
 	Raw *simplejson.Json
 }
 
+type TLSConfig struct {
+	CACert     string `json:"ca_cert"`
+	ClientCert string `json:"client_cert"`
+	ClientKey  string `json:"client_key"`
+	Insecure   bool   `json:"insecure"`
+}
+
+func parseTLSConfig(tls *simplejson.Json) *TLSConfig {
+	if tls.Interface() == nil {
+		return nil
+	}
+
+	return &TLSConfig{
+		CACert:     tls.Get("ca_cert").MustString(),
+		ClientCert: tls.Get("client_cert").MustString(),
+		ClientKey:  tls.Get("client_key").MustString(),
+		Insecure:   tls.Get("insecure").MustBool(),
+	}
+}
+
 type VaultConfig struct {
-	Token     string
-	Address   string
-	ShouldUse bool
+	Address string
+
+	Token string
+
+	AuthMountPath string
+	RoleID        string
+	SecretID      string
+
+	TLS *TLSConfig
 }
 
 func NewConfig() *Config {
 	return &Config{
-		Vault: VaultConfig{
-			Token:     "",
-			Address:   "",
-			ShouldUse: false,
-		},
 		Pipelines: make(map[string]*PipelineConfig, 20),
 	}
 }
 
-func NewConfigFromFile(path string) *Config {
-	logger.Infof("reading config %q", path)
-	yamlContents, err := os.ReadFile(path)
-	if err != nil {
-		logger.Fatalf("can't read config file %q: %s", path, err)
+func NewConfigFromFiles(paths []string) *Config {
+	mergedConfig := make(map[any]any, len(paths))
+
+	for _, path := range paths {
+		logger.Infof("reading config %q", path)
+		yamlContents, err := os.ReadFile(path)
+		if err != nil {
+			logger.Fatalf("can't read config file %q: %s", path, err)
+		}
+		var currentConfig map[any]any
+		if err := yaml.Unmarshal(yamlContents, &currentConfig); err != nil {
+			logger.Fatalf("can't parse config file yaml %q: %s", path, err)
+		}
+
+		mergedConfig = mergeYAMLs(mergedConfig, currentConfig)
 	}
 
-	jsonContents, err := yaml.YAMLToJSON(yamlContents)
+	mergedYAML, err := yaml.Marshal(mergedConfig)
 	if err != nil {
-		logger.Infof("config content:\n%s", logger.Numerate(string(yamlContents)))
-		logger.Fatalf("can't parse config file yaml %q: %s", path, err.Error())
+		logger.Fatalf("can't marshal merged config to YAML: %s", err)
+	}
+
+	jsonContents, err := k8s_yaml.YAMLToJSON(mergedYAML)
+	if err != nil {
+		logger.Infof("config content:\n%s", logger.Numerate(string(mergedYAML)))
+		logger.Fatalf("can't parse config file yaml %q: %s", paths, err.Error())
 	}
 
 	object, err := simplejson.NewJson(jsonContents)
 	if err != nil {
-		logger.Fatalf("can't convert config to json %q: %s", path, err.Error())
+		logger.Fatalf("can't convert config to json %q: %s", paths, err.Error())
 	}
 
 	err = applyEnvs(object)
@@ -101,22 +141,20 @@ func NewConfigFromFile(path string) *Config {
 	}
 
 	config := parseConfig(object)
-	var apps []funcApplier
-
-	// add applicator for env variables
-	apps = append(apps, &envs{})
 
 	// if vault is used then set value otherwise it is empty variable
 	vault := &vault{}
-	if config.Vault.ShouldUse {
-		vault, err = newVault(config.Vault.Address, config.Vault.Token)
+	if config.Vault != nil {
+		vault, err = newVault(config.Vault)
 		if err != nil {
 			logger.Fatalf("can't create vault client: %s", err.Error())
 		}
 	}
 
-	// add applicator for vault
-	apps = append(apps, vault)
+	// add applicators
+	apps := []funcApplier{
+		vault,
+	}
 
 	for _, p := range config.Pipelines {
 		applyConfigFuncs(apps, p.Raw)
@@ -142,30 +180,20 @@ func applyEnvs(object *simplejson.Json) error {
 		}
 	}
 
+	applyConfigFunc(&envs{}, object)
+
 	return nil
 }
 
 func parseConfig(object *simplejson.Json) *Config {
-	config := NewConfig()
-	vault := object.Get("vault")
 	var err error
 
-	addr := vault.Get("address")
-	if addr.Interface() != nil {
-		config.Vault.Address, err = addr.String()
-		if err != nil {
-			logger.Panicf("can't parse vault address: %s", err.Error())
-		}
-	}
+	config := NewConfig()
 
-	token := vault.Get("token")
-	if token.Interface() != nil {
-		config.Vault.Token, err = token.String()
-		if err != nil {
-			logger.Panicf("can't parse vault token: %s", err.Error())
-		}
+	config.Vault, err = parseVaultConfig(object.Get("vault"))
+	if err != nil {
+		logger.Fatalf("can't parse vault config: %s", err.Error())
 	}
-	config.Vault.ShouldUse = config.Vault.Address != "" && config.Vault.Token != ""
 
 	pipelinesJson := object.Get("pipelines")
 	pipelines := pipelinesJson.MustMap()
@@ -181,6 +209,44 @@ func parseConfig(object *simplejson.Json) *Config {
 	}
 
 	return config
+}
+
+func parseVaultConfig(vault *simplejson.Json) (*VaultConfig, error) {
+	if vault.Interface() == nil {
+		return nil, nil
+	}
+
+	vc := &VaultConfig{
+		Address: vault.Get("address").MustString(),
+
+		Token: vault.Get("token").MustString(),
+
+		AuthMountPath: vault.Get("auth_mount_path").MustString(),
+		RoleID:        vault.Get("role_id").MustString(),
+		SecretID:      vault.Get("secret_id").MustString(),
+
+		TLS: parseTLSConfig(vault.Get("tls")),
+	}
+
+	if vc.Address == "" {
+		return nil, errors.New("vault address must be provided")
+	}
+	if vc.TLS != nil {
+		if vc.TLS.ClientCert != "" && vc.TLS.ClientKey == "" ||
+			vc.TLS.ClientCert == "" && vc.TLS.ClientKey != "" {
+			return nil, errors.New("both client cert and client key must be provided")
+		}
+	}
+
+	if vc.Token != "" {
+		return vc, nil
+	}
+
+	if vc.AuthMountPath == "" && vc.RoleID == "" && vc.SecretID == "" {
+		return nil, errors.New("one of auth methods must be specified: token or role&secret")
+	}
+
+	return vc, nil
 }
 
 func validatePipelineName(name string) error {
@@ -239,6 +305,27 @@ func tryApplyFunc(app funcApplier, field *simplejson.Json) (string, bool) {
 	return "", false
 }
 
+func DecodeConfig(config any, configJson []byte) error {
+	object, err := simplejson.NewJson(configJson)
+	if err != nil {
+		return err
+	}
+
+	err = preallocSlicesFromJSON(reflect.ValueOf(config), object)
+	if err != nil {
+		return err
+	}
+
+	err = SetDefaultValues(config)
+	if err != nil {
+		return err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(configJson))
+	dec.DisallowUnknownFields()
+	return dec.Decode(config)
+}
+
 // Parse holy shit! who write this function?
 func Parse(ptr any, values map[string]int) error {
 	v := reflect.ValueOf(ptr).Elem()
@@ -282,8 +369,8 @@ func Parse(ptr any, values map[string]int) error {
 	return nil
 }
 
-// it isn't just a recursion
-// it also captures values with the same name from parent
+// it isn't just a recursion, it also captures values with the same name from parent
+// if the child value has zero value
 // i.e. take this config:
 //
 //	{
@@ -296,21 +383,24 @@ func Parse(ptr any, values map[string]int) error {
 // this function will set `config.Child.T = config.T`
 // see file.d/cfg/config_test.go:TestHierarchy for an example
 func ParseChild(parent reflect.Value, v reflect.Value, values map[string]int) error {
-	if v.CanAddr() {
-		for i := 0; i < v.NumField(); i++ {
-			name := v.Type().Field(i).Name
-			val := parent.FieldByName(name)
-			if val.CanAddr() {
-				v.Field(i).Set(val)
-			}
+	if !v.CanAddr() {
+		return nil
+	}
+
+	for i := range v.NumField() {
+		// set parent value only if child has zero value
+		if !v.Field(i).IsZero() {
+			continue
 		}
 
-		err := Parse(v.Addr().Interface(), values)
-		if err != nil {
-			return err
+		name := v.Type().Field(i).Name
+		val := parent.FieldByName(name)
+		if val.CanAddr() {
+			v.Field(i).Set(val)
 		}
 	}
-	return nil
+
+	return Parse(v.Addr().Interface(), values)
 }
 
 // ParseSlice recursively parses elements of an slice
@@ -325,37 +415,7 @@ func ParseSlice(v reflect.Value, values map[string]int) error {
 }
 
 func ParseField(v reflect.Value, vField reflect.Value, tField *reflect.StructField, values map[string]int) error {
-	tag := tField.Tag.Get("required")
-	required := tag == trueValue
-
-	tag = tField.Tag.Get("default")
-	if tag != "" {
-		// need to check current value of field and then set default in case of empty value
-		switch vField.Kind() {
-		case reflect.String:
-			if vField.String() == "" {
-				vField.SetString(tag)
-			}
-		case reflect.Int:
-			if vField.Int() == 0 { // like in vField.IsZero
-				val, err := strconv.Atoi(tag)
-				if err != nil {
-					return fmt.Errorf("default value for field %s should be int, got=%s: %w", tField.Name, tag, err)
-				}
-				vField.SetInt(int64(val))
-			}
-		case reflect.Slice:
-			if vField.Len() == 0 {
-				val := strings.Fields(tag)
-				vField.Set(reflect.MakeSlice(vField.Type(), len(val), len(val)))
-				for i, v := range val {
-					vField.Index(i).SetString(v)
-				}
-			}
-		}
-	}
-
-	tag = tField.Tag.Get("options")
+	tag := tField.Tag.Get("options")
 	if tag != "" {
 		parts := strings.Split(tag, "|")
 		if vField.Kind() != reflect.String {
@@ -520,6 +580,9 @@ func ParseField(v reflect.Value, vField reflect.Value, tField *reflect.StructFie
 		}
 	}
 
+	tag = tField.Tag.Get("required")
+	required := tag == trueValue
+
 	if required && vField.IsZero() {
 		return fmt.Errorf("field %s should set as non-zero value", tField.Name)
 	}
@@ -561,6 +624,171 @@ func ParseFieldSelector(selector string) []string {
 	return result
 }
 
+func BuildFieldSelector(fields []string) string {
+	var builder strings.Builder
+	for i, field := range fields {
+		escaped := strings.ReplaceAll(field, ".", `\.`)
+		builder.WriteString(escaped)
+		if i != len(fields)-1 {
+			builder.WriteByte('.')
+		}
+	}
+	return builder.String()
+}
+
+// Parses several fields selectors and removes nested fields.
+// If there are empty field selectors or no selectors at all error returned.
+// For example:
+// {"a", "a.b"} and {"a"} give the same results
+// because field "a.b" is nested to field "a".
+// Used in remove_fields plugin and keep_fields plugin
+// to prevent extra selections.
+func ParseNestedFields(fields []string) ([][]string, error) {
+	if len(fields) == 0 {
+		return nil, errors.New("empty fields list")
+	}
+
+	paths := make([][]string, 0, len(fields))
+
+	for _, field := range fields {
+		path := ParseFieldSelector(field)
+		if len(path) == 0 {
+			return nil, errors.New("empty path parsed")
+		}
+
+		paths = append(paths, path)
+	}
+
+	sort.Slice(paths, func(i, j int) bool {
+		return len(paths[i]) < len(paths[j])
+	})
+
+	result := make([][]string, 0, len(paths))
+
+	for i, longPath := range paths {
+		longSelector := strings.Join(longPath, ".")
+
+		ok := true
+		for _, shortPath := range paths[:i] {
+			shortSelector := strings.Join(shortPath, ".")
+
+			if slices.Equal(shortPath, longPath[:len(shortPath)]) {
+				if len(shortPath) == len(longPath) {
+					logger.Warnf("path '%s' duplicates", longSelector)
+				} else {
+					logger.Warnf("path '%s' included in path '%s'; remove nested path", longSelector, shortSelector)
+				}
+
+				ok = false
+				break
+			}
+		}
+
+		if ok {
+			result = append(result, longPath)
+		}
+	}
+
+	return result, nil
+}
+
+func SetDefaultValues(data any) error {
+	t := reflect.TypeOf(data).Elem()
+	v := reflect.ValueOf(data).Elem()
+
+	if t.Kind() != reflect.Struct {
+		return nil
+	}
+
+	for i := 0; i < t.NumField(); i++ {
+		tField := t.Field(i)
+		vField := v.Field(i)
+
+		vFieldKind := vField.Kind()
+
+		var err error
+		switch vFieldKind {
+		case reflect.Struct:
+			err = SetDefaultValues(vField.Addr().Interface())
+			if err != nil {
+				return err
+			}
+		case reflect.Slice:
+			for i := 0; i < vField.Len(); i++ {
+				item := vField.Index(i)
+				if item.Kind() == reflect.Struct {
+					err = SetDefaultValues(item.Addr().Interface())
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		defaultValue := tField.Tag.Get("default")
+		if defaultValue != "" {
+			if vField.IsZero() {
+				if j, ok := vField.Addr().Interface().(json.Unmarshaler); ok {
+					if err := j.UnmarshalJSON([]byte(strconv.Quote(defaultValue))); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			switch vFieldKind {
+			case reflect.Bool:
+				currentValue := vField.Bool()
+				if !currentValue {
+					switch defaultValue {
+					case "true":
+						vField.SetBool(true)
+					case "false":
+						vField.SetBool(false)
+					}
+				}
+			case reflect.String:
+				if vField.String() == "" {
+					vField.SetString(defaultValue)
+				}
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				if vField.Int() == 0 { // like in vField.IsZero
+					val, err := strconv.ParseInt(defaultValue, 10, vField.Type().Bits())
+					if err != nil {
+						return fmt.Errorf("default value for field %s should be %s, got=%s: %w", tField.Name, vFieldKind, defaultValue, err)
+					}
+					vField.SetInt(val)
+				}
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				if vField.Uint() == 0 {
+					val, err := strconv.ParseUint(defaultValue, 10, vField.Type().Bits())
+					if err != nil {
+						return fmt.Errorf("default value for field %s should be %s, got=%s: %w", tField.Name, vFieldKind, defaultValue, err)
+					}
+					vField.SetUint(val)
+				}
+			case reflect.Float32, reflect.Float64:
+				if vField.Float() == 0 {
+					val, err := strconv.ParseFloat(defaultValue, vField.Type().Bits())
+					if err != nil {
+						return fmt.Errorf("default value for field %s should be %s, got=%s: %w", tField.Name, vFieldKind, defaultValue, err)
+					}
+					vField.SetFloat(val)
+				}
+			case reflect.Slice:
+				if vField.Len() == 0 {
+					val := strings.Fields(defaultValue)
+					vField.Set(reflect.MakeSlice(vField.Type(), len(val), len(val)))
+					for i, v := range val {
+						vField.Index(i).SetString(v)
+					}
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
 func ListToMap(a []string) map[string]bool {
 	result := make(map[string]bool, len(a))
 	for _, key := range a {
@@ -575,9 +803,86 @@ func CompileRegex(s string) (*regexp.Regexp, error) {
 		return nil, fmt.Errorf(`regexp is empty`)
 	}
 
-	if s == "" || s[0] != '/' || s[len(s)-1] != '/' {
+	if s == "/" || s[0] != '/' || s[len(s)-1] != '/' {
 		return nil, fmt.Errorf(`regexp "%s" should be surrounded by "/"`, s)
 	}
 
 	return regexp.Compile(s[1 : len(s)-1])
+}
+
+// preallocSlicesFromJSON pre-sizes []struct config fields from the raw JSON.
+func preallocSlicesFromJSON(v reflect.Value, object *simplejson.Json) error {
+	if object == nil {
+		return nil
+	}
+
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return nil
+		}
+		return preallocSlicesFromJSON(v.Elem(), object)
+	case reflect.Struct:
+		t := v.Type()
+		for i := range t.NumField() {
+			tField := t.Field(i)
+			if !tField.IsExported() {
+				continue
+			}
+
+			// before: `json:"something,omitempty"`
+			key, _, _ := strings.Cut(tField.Tag.Get("json"), ",")
+			// after: `json:"something"`
+			child, ok := object.CheckGet(key)
+			if !ok {
+				continue
+			}
+
+			if err := preallocSlicesFromJSON(v.Field(i), child); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice:
+		arr, err := object.Array()
+		if err != nil {
+			return nil
+		}
+
+		elemType := v.Type().Elem()
+		// only prealloc for slices whose elements type may carry defaults.
+		if elemType.Kind() != reflect.Struct {
+			return nil
+		}
+
+		newSlice := reflect.MakeSlice(v.Type(), len(arr), len(arr))
+		for i := range len(arr) {
+			item := newSlice.Index(i)
+			if err := preallocSlicesFromJSON(item, object.GetIndex(i)); err != nil {
+				return err
+			}
+		}
+
+		v.Set(newSlice)
+	}
+
+	return nil
+}
+
+func mergeYAMLs(a, b map[any]any) map[any]any {
+	merged := make(map[any]any)
+	for k, v := range a {
+		merged[k] = v
+	}
+	for k, v := range b {
+		if existingValue, exists := merged[k]; exists {
+			if existingMap, ok := existingValue.(map[any]any); ok {
+				if newMap, ok := v.(map[any]any); ok {
+					merged[k] = mergeYAMLs(existingMap, newMap)
+					continue
+				}
+			}
+		}
+		merged[k] = v
+	}
+	return merged
 }

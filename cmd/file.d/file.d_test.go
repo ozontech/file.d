@@ -21,13 +21,9 @@ import (
 	_ "github.com/ozontech/file.d/plugin/action/rename"
 	_ "github.com/ozontech/file.d/plugin/action/throttle"
 	_ "github.com/ozontech/file.d/plugin/input/fake"
-	"github.com/ozontech/file.d/plugin/input/file"
-	http2 "github.com/ozontech/file.d/plugin/input/http"
-	k8s2 "github.com/ozontech/file.d/plugin/input/k8s"
+	"github.com/ozontech/file.d/plugin/input/k8s/meta"
 	_ "github.com/ozontech/file.d/plugin/output/devnull"
-	"github.com/ozontech/file.d/plugin/output/gelf"
 	_ "github.com/ozontech/file.d/plugin/output/kafka"
-	"github.com/ozontech/file.d/plugin/output/splunk"
 	uuid "github.com/satori/go.uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -74,22 +70,23 @@ const testTime = 10 * time.Minute
 // E.g. keep this test running while you are sleeping :)
 func TestEndToEnd(t *testing.T) {
 	configFilename := "./../testdata/config/e2e.yaml"
+	configOverrideFilename := "./../testdata/config/e2e.override.yaml"
 	iterationInterval := time.Second * 10
 	writerCount := 8
 	fileCount := 8
 
 	// we are very deterministic :)
-	rand.Seed(0)
+	rnd := rand.New(rand.NewSource(0))
 
 	// disable k8s environment
-	k8s2.DisableMetaUpdates = true
-	k8s2.MetaWaitTimeout = time.Millisecond
-	k8s2.MaintenanceInterval = time.Millisecond * 100
+	meta.DisableMetaUpdates = true
+	meta.MetaWaitTimeout = time.Millisecond
+	meta.MaintenanceInterval = time.Millisecond * 100
 
 	filesDir := t.TempDir()
 	offsetsDir := t.TempDir()
 
-	config := cfg.NewConfigFromFile(configFilename)
+	config := cfg.NewConfigFromFiles([]string{configFilename, configOverrideFilename})
 	input := config.Pipelines["test"].Raw.Get("input")
 	input.Set("watching_dir", filesDir)
 	input.Set("offsets_file", filepath.Join(offsetsDir, "offsets.yaml"))
@@ -99,8 +96,8 @@ func TestEndToEnd(t *testing.T) {
 
 	tm := time.Now()
 	for {
-		for i := 0; i < writerCount; i++ {
-			go runWriter(filesDir, fileCount)
+		for range writerCount {
+			go runWriter(filesDir, fileCount, rnd)
 		}
 
 		time.Sleep(iterationInterval)
@@ -110,7 +107,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
-func runWriter(tempDir string, files int) {
+func runWriter(tempDir string, files int, rnd *rand.Rand) {
 	format := `{"log":"%s\n","stream":"stderr"}`
 	panicLines := make([]string, 0)
 	for _, line := range strings.Split(panicContent, "\n") {
@@ -120,7 +117,7 @@ func runWriter(tempDir string, files int) {
 		panicLines = append(panicLines, fmt.Sprintf(format, line))
 	}
 
-	for i := 0; i < files; i++ {
+	for range files {
 		u1 := strings.ReplaceAll(uuid.NewV4().String(), "-", "")
 		u2 := strings.ReplaceAll(uuid.NewV4().String(), "-", "")
 		name := path.Join(tempDir, "pod_ns_container-"+u1+u2+".log")
@@ -134,10 +131,10 @@ func runWriter(tempDir string, files int) {
 			}
 
 			stream := "stderr"
-			if rand.Int()%3 == 0 {
+			if rnd.Int()%3 == 0 {
 				stream = "stderr"
 			}
-			if rand.Int()%100 == 0 {
+			if rnd.Int()%100 == 0 {
 				for k := 0; k < 8; k++ {
 					_, _ = fmt.Fprintf(logFile, multilineJSON, stream)
 					_, _ = logFile.Write([]byte{'\n'})
@@ -184,7 +181,8 @@ func TestThatPluginsAreImported(t *testing.T) {
 		"throttle",
 	}
 	for _, pluginName := range action {
-		pluginInfo := fd.DefaultPluginRegistry.Get(pipeline.PluginKindAction, pluginName)
+		pluginInfo, err := fd.DefaultPluginRegistry.Get(pipeline.PluginKindAction, pluginName)
+		require.NoError(t, err)
 		require.NotNil(t, pluginInfo)
 	}
 
@@ -196,7 +194,8 @@ func TestThatPluginsAreImported(t *testing.T) {
 		"kafka",
 	}
 	for _, pluginName := range input {
-		pluginInfo := fd.DefaultPluginRegistry.Get(pipeline.PluginKindInput, pluginName)
+		pluginInfo, err := fd.DefaultPluginRegistry.Get(pipeline.PluginKindInput, pluginName)
+		require.NoError(t, err)
 		require.NotNil(t, pluginInfo)
 	}
 
@@ -211,14 +210,15 @@ func TestThatPluginsAreImported(t *testing.T) {
 		"stdout",
 	}
 	for _, pluginName := range output {
-		pluginInfo := fd.DefaultPluginRegistry.Get(pipeline.PluginKindOutput, pluginName)
+		pluginInfo, err := fd.DefaultPluginRegistry.Get(pipeline.PluginKindOutput, pluginName)
+		require.NoError(t, err)
 		require.NotNil(t, pluginInfo)
 	}
 }
 
 type testConfig struct {
 	name       string
-	factory    func() (pipeline.AnyPlugin, pipeline.AnyConfig)
+	kind       pipeline.PluginKind
 	configJSON string
 }
 
@@ -226,36 +226,36 @@ func TestConfigParseValid(t *testing.T) {
 	testList := []testConfig{
 		{
 			name:       "file",
-			factory:    file.Factory,
-			configJSON: `{"offsets_op":"tail","persistence_mode":"sync","watching_dir":"/var/"}`,
+			kind:       pipeline.PluginKindInput,
+			configJSON: `{"offsets_op":"tail","persistence_mode":"sync","watching_dir":"/var/", "offsets_file": "./offset.yaml"}`,
 		},
 		{
 			name:       "http",
-			factory:    http2.Factory,
-			configJSON: `{"address": ":9001","emulate_mode":"yes"}`,
+			kind:       pipeline.PluginKindInput,
+			configJSON: `{"address": ":9001","emulate_mode":"elasticsearch"}`,
 		},
 		{
 			name:       "k8s",
-			factory:    k8s2.Factory,
+			kind:       pipeline.PluginKindInput,
 			configJSON: `{"split_event_size":1000,"watching_dir":"/var/log/containers/","offsets_file":"/data/k8s-offsets.yaml"}`,
 		},
 		{
 			name:       "gelf",
-			factory:    gelf.Factory,
+			kind:       pipeline.PluginKindOutput,
 			configJSON: `{"endpoint":"graylog.svc.cluster.local:12201","reconnect_interval":"1m","default_short_message_value":"message isn't provided"}`,
 		},
 		{
 			name:       "splunk",
-			factory:    splunk.Factory,
+			kind:       pipeline.PluginKindOutput,
 			configJSON: `{"endpoint":"splunk_endpoint","token":"value_token"}`,
 		},
 	}
 	for _, tl := range testList {
-		tl := tl
 		t.Run(tl.name, func(t *testing.T) {
 			t.Parallel()
-			_, config := tl.factory()
-			err := fd.DecodeConfig(config, []byte(tl.configJSON))
+			pluginInfo, err := fd.DefaultPluginRegistry.Get(tl.kind, tl.name)
+			require.NoError(t, err)
+			_, err = pipeline.GetConfig(pluginInfo, []byte(tl.configJSON), map[string]int{"gomaxprocs": 1, "capacity": 64})
 			assert.NoError(t, err, "shouldn't be an error")
 		})
 	}
@@ -265,26 +265,36 @@ func TestConfigParseInvalid(t *testing.T) {
 	testList := []testConfig{
 		{
 			name:       "http",
-			factory:    http2.Factory,
+			kind:       pipeline.PluginKindInput,
 			configJSON: `{"address": ":9001","emulate_mode":"yes","un_exist_field":"bla-bla"}`,
 		},
 		{
 			name:       "k8s",
-			factory:    k8s2.Factory,
+			kind:       pipeline.PluginKindInput,
 			configJSON: `{"split_event_size":pp,"watching_dir":"/var/log/containers/","offsets_file":"/data/k8s-offsets.yaml"}`,
 		},
 		{
 			name:       "gelf",
-			factory:    gelf.Factory,
+			kind:       pipeline.PluginKindOutput,
 			configJSON: `{"reconnect_interval_1":"1m","default_short_message_value":"message isn't provided"}`,
+		},
+		{
+			name:       "http",
+			kind:       pipeline.PluginKindInput,
+			configJSON: `{"address": ":9001","emulate_mode":"yes"}`,
+		},
+		{
+			name:       "file",
+			kind:       pipeline.PluginKindInput,
+			configJSON: `{"offsets_op":"tail","persistence_mode":"sync","watching_dir":"/var/"}`,
 		},
 	}
 	for _, tl := range testList {
-		tl := tl
 		t.Run(tl.name, func(t *testing.T) {
 			t.Parallel()
-			_, config := tl.factory()
-			err := fd.DecodeConfig(config, []byte(tl.configJSON))
+			pluginInfo, err := fd.DefaultPluginRegistry.Get(tl.kind, tl.name)
+			require.NoError(t, err)
+			_, err = pipeline.GetConfig(pluginInfo, []byte(tl.configJSON), map[string]int{"gomaxprocs": 1, "capacity": 64})
 			assert.Error(t, err, "should be an error")
 		})
 	}

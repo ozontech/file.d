@@ -4,6 +4,7 @@ import (
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
+	"github.com/ozontech/file.d/xtime"
 )
 
 /*{ introduction
@@ -25,13 +26,15 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
-	// > List of date formats to parse a field. Available list items should be one of `ansic|unixdate|rubydate|rfc822|rfc822z|rfc850|rfc1123|rfc1123z|rfc3339|rfc3339nano|kitchen|stamp|stampmilli|stampmicro|stampnano|unixtime|nginx_errorlog`.
+	// > List of date formats to parse a field. Can be specified as a datetime layout in Go [time.Parse](https://pkg.go.dev/time#Parse) format or by alias.
+	// > List of available datetime format aliases can be found [here](/pipeline/README.md#datetime-parse-formats).
 	SourceFormats  []string `json:"source_formats" default:"rfc3339nano,rfc3339"` // *
 	SourceFormats_ []string
 
 	// > @3@4@5@6
 	// >
-	// > Date format to convert to.
+	// > Date format to convert to. Can be specified as a datetime layout in Go [time.Parse](https://pkg.go.dev/time#Parse) format or by alias.
+	// > List of available datetime format aliases can be found [here](/pipeline/README.md#datetime-parse-formats).
 	TargetFormat  string `json:"target_format" default:"unixtime"` // *
 	TargetFormat_ string
 
@@ -56,14 +59,14 @@ func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams
 	p.config = config.(*Config)
 
 	for _, formatName := range p.config.SourceFormats {
-		format, err := pipeline.ParseFormatName(formatName)
+		format, err := xtime.ParseFormatName(formatName)
 		if err != nil {
 			format = formatName
 		}
 		p.config.SourceFormats_ = append(p.config.SourceFormats_, format)
 	}
 
-	format, err := pipeline.ParseFormatName(p.config.TargetFormat)
+	format, err := xtime.ParseFormatName(p.config.TargetFormat)
 	if err != nil {
 		format = p.config.TargetFormat
 	}
@@ -83,11 +86,18 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	if isValidType {
 		date := dateNode.AsString()
 		for _, format := range p.config.SourceFormats_ {
-			t, err := pipeline.ParseTime(format, date)
+			t, err := xtime.ParseTime(format, date)
 			if err == nil {
-				if p.config.TargetFormat_ == pipeline.UnixTime {
+				switch p.config.TargetFormat_ {
+				case xtime.UnixTime:
 					dateNode.MutateToInt(int(t.Unix()))
-				} else {
+				case xtime.UnixTimeMilli:
+					dateNode.MutateToInt(int(t.UnixMilli()))
+				case xtime.UnixTimeMicro:
+					dateNode.MutateToInt(int(t.UnixMicro()))
+				case xtime.UnixTimeNano:
+					dateNode.MutateToInt(int(t.UnixNano()))
+				default:
 					dateNode.MutateToString(t.Format(p.config.TargetFormat_))
 				}
 

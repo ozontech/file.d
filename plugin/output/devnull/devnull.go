@@ -1,9 +1,10 @@
 package devnull
 
 import (
+	"sync/atomic"
+
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
-	"go.uber.org/atomic"
 )
 
 /*{ introduction
@@ -12,6 +13,7 @@ It provides an API to test pipelines and other plugins.
 
 type Plugin struct {
 	controller pipeline.OutputPluginController
+	router     *pipeline.Router
 	outFn      func(event *pipeline.Event)
 	total      *atomic.Int64
 }
@@ -31,6 +33,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 
 func (p *Plugin) Start(_ pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
 	p.controller = params.Controller
+	p.router = params.Router
 	p.total = &atomic.Int64{}
 }
 

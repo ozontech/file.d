@@ -2,15 +2,16 @@ package set_time
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/test"
+	"github.com/ozontech/file.d/xtime"
+	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/stretchr/testify/require"
-	insaneJSON "github.com/vitkovskii/insane-json"
-	"go.uber.org/atomic"
 )
 
 func TestPlugin_Do(t *testing.T) {
@@ -30,7 +31,7 @@ func TestPlugin_Do(t *testing.T) {
 		{
 			Name: "unix",
 			Config: &Config{
-				Format: pipeline.UnixTime,
+				Format: xtime.UnixTime,
 				Field:  "time",
 			},
 			Root: `{}`,
@@ -115,13 +116,9 @@ func TestPlugin_Do(t *testing.T) {
 	for _, tc := range tcs {
 		t.Run(tc.Name, func(t *testing.T) {
 			require.NoError(t, root.DecodeString(tc.Root))
+			cfg.Parse(tc.Config, nil)
 
-			err := cfg.Parse(tc.Config, nil)
-			require.NoError(t, err)
-
-			plugin := &Plugin{
-				config: tc.Config,
-			}
+			plugin := &Plugin{}
 			event := &pipeline.Event{
 				Root: root,
 			}
@@ -136,30 +133,20 @@ func TestPlugin_Do(t *testing.T) {
 }
 
 func TestE2E_Plugin(t *testing.T) {
-	config := &Config{Format: pipeline.UnixTime, Field: "timestamp"}
-
-	err := cfg.Parse(config, nil)
-	require.NoError(t, err)
-
+	config := test.NewConfig(&Config{Format: xtime.UnixTime, Field: "timestamp"}, nil)
 	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
 
-	outEvents := make([]*pipeline.Event, 0)
 	counter := atomic.Int32{}
 	output.SetOutFn(func(e *pipeline.Event) {
-		outEvents = append(outEvents, e)
-		counter.Dec()
+		require.NotEqual(t, "", e.Root.Dig("timestamp").AsString(), "wrong out event")
+		counter.Add(-1)
 	})
 
 	counter.Add(1)
-	input.In(0, "test.log", 0, []byte(`{"message":123}`))
+	input.In(0, "test.log", test.NewOffset(0), []byte(`{"message":123}`))
 
 	for counter.Load() != 0 {
 		time.Sleep(time.Millisecond * 10)
 	}
 	p.Stop()
-
-	require.Equal(t, 1, len(outEvents), "wrong out events count")
-	timestamp := outEvents[0].Root.Dig("timestamp")
-	require.NotNil(t, timestamp)
-	require.NotEqual(t, "", timestamp.EncodeToString(), "wrong out event")
 }
