@@ -200,7 +200,6 @@ func TestCheckType(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			var eventRoot *insaneJSON.Root
@@ -213,7 +212,7 @@ func TestCheckType(t *testing.T) {
 					eventRoot, err = insaneJSON.DecodeString(d.eventStr)
 					require.NoError(t, err)
 				}
-				got := node.Check(eventRoot)
+				got := node.Check(eventData{eventRoot})
 				assert.Equal(t, d.want, got, "invalid result for event %q", d.eventStr)
 			}
 		})
@@ -354,7 +353,6 @@ func TestCheckTypeDuplicateValues(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			node, err := NewCheckTypeOpNode(tt.node.field, tt.node.values)
@@ -366,7 +364,7 @@ func TestCheckTypeDuplicateValues(t *testing.T) {
 				eventStr := logsMap[d.checkType]
 				eventRoot, err := insaneJSON.DecodeString(eventStr)
 				require.NoError(t, err, "must be no error on decode checkEvent")
-				got := ctnode.Check(eventRoot)
+				got := ctnode.Check(eventData{eventRoot})
 				assert.Equal(t, d.want, got, "invalid result for check %d of type %q", i, d.checkType)
 			}
 		})

@@ -1,7 +1,7 @@
 ARG APP_IMAGE=ubuntu:latest
 
 # Build
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.1-alpine AS build
 
 ARG VERSION
 ARG BUILD_TIME
@@ -34,7 +34,7 @@ RUN if [ -f /etc/debian_version ]; then \
         && rm -rf /var/lib/apt/lists/* \
         && apt-get clean; \
     elif [ -f /etc/redhat-release ]; then \
-        dnf clean all || true \
+        dnf clean all || true && \
         dnf update -y && dnf install -y \
         systemd \
         && dnf clean all; \

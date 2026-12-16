@@ -18,7 +18,7 @@ func TestJson(t *testing.T) {
 		name string
 
 		input  string
-		params map[string]any
+		params Params
 
 		want          map[string]string
 		wantCreateErr bool
@@ -39,7 +39,7 @@ func TestJson(t *testing.T) {
 		{
 			name:  "valid_max_fields_size",
 			input: inputJson,
-			params: map[string]any{
+			params: Params{
 				jsonMaxFieldsSizeParam: map[string]any{
 					"":               json.Number("1"),
 					"not_exists":     json.Number("100"),
@@ -61,7 +61,7 @@ func TestJson(t *testing.T) {
 		{
 			name:  "valid_max_fields_size_single",
 			input: inputJson,
-			params: map[string]any{
+			params: Params{
 				jsonMaxFieldsSizeParam: map[string]any{
 					"f2.f2_2.f2_2_2": json.Number("4"),
 				},
@@ -77,14 +77,14 @@ func TestJson(t *testing.T) {
 		},
 		{
 			name: "invalid_create_1",
-			params: map[string]any{
+			params: Params{
 				jsonMaxFieldsSizeParam: "not_map",
 			},
 			wantCreateErr: true,
 		},
 		{
 			name: "invalid_create_2",
-			params: map[string]any{
+			params: Params{
 				jsonMaxFieldsSizeParam: map[string]any{
 					"test": json.Number("not_num"),
 				},
@@ -93,7 +93,7 @@ func TestJson(t *testing.T) {
 		},
 		{
 			name: "invalid_create_3",
-			params: map[string]any{
+			params: Params{
 				jsonMaxFieldsSizeParam: map[string]any{
 					"test": json.Number("1.2"),
 				},
@@ -107,7 +107,6 @@ func TestJson(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -143,15 +142,15 @@ func TestJson(t *testing.T) {
 
 func genBenchFields(count int) string {
 	var sb strings.Builder
-	for i := 0; i < count; i++ {
-		sb.WriteString(fmt.Sprintf(`"field_%d":"vaaaaaaaaaaaaaal_%d",`, i, i))
+	for i := range count {
+		fmt.Fprintf(&sb, `"field_%d":"vaaaaaaaaaaaaaal_%d",`, i, i)
 	}
 	return sb.String()
 }
 
 func genBenchParams(count, maxLen int) map[string]int {
 	m := map[string]int{}
-	for i := 0; i < count; i++ {
+	for i := range count {
 		m[fmt.Sprintf("field_%d", i)] = maxLen
 	}
 	return m
@@ -165,25 +164,25 @@ func BenchmarkCutFieldsBySize(b *testing.B) {
 		params map[string]int
 	}{
 		{
-			json: []byte(fmt.Sprintf(benchJsonFormat, genBenchFields(0))),
+			json: fmt.Appendf(nil, benchJsonFormat, genBenchFields(0)),
 			params: map[string]int{
 				"message": 7,
 			},
 		},
 		{
-			json:   []byte(fmt.Sprintf(benchJsonFormat, genBenchFields(10))),
+			json:   fmt.Appendf(nil, benchJsonFormat, genBenchFields(10)),
 			params: genBenchParams(9, 3),
 		},
 		{
-			json:   []byte(fmt.Sprintf(benchJsonFormat, genBenchFields(100))),
+			json:   fmt.Appendf(nil, benchJsonFormat, genBenchFields(100)),
 			params: genBenchParams(98, 5),
 		},
 		{
-			json:   []byte(fmt.Sprintf(benchJsonFormat, genBenchFields(1000))),
+			json:   fmt.Appendf(nil, benchJsonFormat, genBenchFields(1000)),
 			params: genBenchParams(997, 7),
 		},
 		{
-			json:   []byte(fmt.Sprintf(benchJsonFormat, genBenchFields(10000))),
+			json:   fmt.Appendf(nil, benchJsonFormat, genBenchFields(10000)),
 			params: genBenchParams(9996, 9),
 		},
 	}
@@ -199,7 +198,7 @@ func BenchmarkCutFieldsBySize(b *testing.B) {
 				cutPositions: make([]jsonCutPos, 0, len(benchCase.params)),
 				mu:           &sync.Mutex{},
 			}
-			for i := 0; i < b.N; i++ {
+			for range b.N {
 				_ = d.cutFieldsBySize(benchCase.json)
 			}
 		})

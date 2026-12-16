@@ -111,6 +111,7 @@ func (c *Config) Configure(t *testing.T, _ *cfg.Config, _ string) {
 					MaxMessageBytes_: 1000000,
 					SslEnabled:       c.SslEnabled,
 					SslSkipVerify:    true,
+					Timeout_:         10 * time.Second,
 				}
 				if tt.sasl.Enabled {
 					config.SaslEnabled = true
@@ -124,8 +125,9 @@ func (c *Config) Configure(t *testing.T, _ *cfg.Config, _ string) {
 					config.ClientCert = "./kafka_auth/certs/client_cert.pem"
 				}
 
-				kafka_out.NewClient(config,
+				kafka_out.NewClient(context.Background(), config,
 					zap.NewNop().WithOptions(zap.WithFatalHook(zapcore.WriteThenPanic)),
+					nil,
 				)
 			},
 			func() {
@@ -154,9 +156,9 @@ func (c *Config) Configure(t *testing.T, _ *cfg.Config, _ string) {
 					config.ClientCert = "./kafka_auth/certs/client_cert.pem"
 				}
 
-				kafka_in.NewClient(config,
+				kafka_in.NewClient(context.Background(), config,
 					zap.NewNop().WithOptions(zap.WithFatalHook(zapcore.WriteThenPanic)),
-					Consumer{},
+					Consumer{}, nil,
 				)
 			},
 		}
@@ -178,5 +180,7 @@ func (c *Config) Validate(_ *testing.T) {}
 type Consumer struct{}
 
 func (c Consumer) Assigned(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {}
+
+func (c Consumer) Revoked(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {}
 
 func (c Consumer) Lost(_ context.Context, _ *kgo.Client, lost map[string][]int32) {}

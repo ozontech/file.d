@@ -7,7 +7,6 @@ import (
 
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/metric"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 type BatchStatus byte
@@ -126,12 +125,12 @@ type Batcher struct {
 	outSeq    int64
 	commitSeq int64
 
-	batchOutFnSeconds        prometheus.Observer
-	commitWaitingSeconds     prometheus.Observer
-	workersInProgress        prometheus.Gauge
-	batchesDoneByMaxSize     prometheus.Counter
-	batchesDoneByTimeout     prometheus.Counter
-	batchesRoutedToDeadQueue prometheus.Counter
+	batchOutFnSeconds        *metric.Histogram
+	commitWaitingSeconds     *metric.Histogram
+	workersInProgress        *metric.Gauge
+	batchesDoneByMaxSize     *metric.Counter
+	batchesDoneByTimeout     *metric.Counter
+	batchesRoutedToDeadQueue *metric.Counter
 }
 
 type (
@@ -159,7 +158,7 @@ func NewBatcher(opts BatcherOptions) *Batcher { // nolint: gocritic // hugeParam
 
 	freeBatches := make(chan *Batch, opts.Workers)
 	fullBatches := make(chan *Batch, opts.Workers)
-	for i := 0; i < opts.Workers; i++ {
+	for range opts.Workers {
 		freeBatches <- newBatch(opts.BatchSizeCount, opts.BatchSizeBytes, opts.FlushTimeout)
 	}
 
@@ -186,7 +185,7 @@ func (b *Batcher) Start(ctx context.Context) {
 	}()
 
 	b.workersWg.Add(b.opts.Workers)
-	for i := 0; i < b.opts.Workers; i++ {
+	for range b.opts.Workers {
 		go b.work()
 	}
 

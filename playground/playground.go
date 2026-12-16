@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bitly/go-simplejson"
@@ -35,12 +36,12 @@ import (
 	_ "github.com/ozontech/file.d/plugin/action/remove_fields"
 	_ "github.com/ozontech/file.d/plugin/action/rename"
 	_ "github.com/ozontech/file.d/plugin/action/set_time"
+	_ "github.com/ozontech/file.d/plugin/action/transform"
 	_ "github.com/ozontech/file.d/plugin/input/fake"
 	"github.com/ozontech/file.d/plugin/output/devnull"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -75,7 +76,7 @@ func (h *playground) Play(ctx context.Context, req PlayRequest) (PlayResponse, e
 		fatalErr = fmt.Errorf("fatal: %s: %s", entry.Message, fatalPayload.String())
 	}))
 
-	pipelineName := fmt.Sprintf("playground_%d", h.nextPipelineID.Inc())
+	pipelineName := fmt.Sprintf("playground_%d", h.nextPipelineID.Add(1))
 	settings := &pipeline.Settings{
 		Decoder:             "json",
 		DecoderParams:       nil,
@@ -83,8 +84,13 @@ func (h *playground) Play(ctx context.Context, req PlayRequest) (PlayResponse, e
 		MaintenanceInterval: time.Millisecond * 100,
 		EventTimeout:        time.Millisecond * 100,
 		IsStrict:            false,
-		MetricHoldDuration:  time.Minute,
 		Pool:                pipeline.PoolTypeLowMem,
+		Metric: &pipeline.MetricSettings{
+			HoldDuration: time.Minute,
+		},
+		Antispam: pipeline.AntispamSettings{
+			Threshold: pipeline.DefaultAntispamThreshold,
+		},
 	}
 	metricsRegistry := prometheus.NewRegistry()
 	p := pipeline.New(pipelineName, settings, metricsRegistry, stdout)
@@ -161,7 +167,7 @@ func formatZapFields(fields []zapcore.Field) strings.Builder {
 		if fatalPayload.Len() > 0 {
 			fatalPayload.WriteString("; ")
 		}
-		fatalPayload.WriteString(fmt.Sprintf("%q=%q", key, value))
+		fmt.Fprintf(&fatalPayload, "%q=%q", key, value)
 	}
 	return fatalPayload
 }
@@ -268,7 +274,7 @@ func preparePipelineLogger(buf *bytes.Buffer, onFatal zapcore.CheckWriteHook) *z
 func formatMetricFamily(families []*dto.MetricFamily) string {
 	b := new(bytes.Buffer)
 	for _, f := range families {
-		_ = expfmt.NewEncoder(b, expfmt.FmtOpenMetrics).Encode(f)
+		_ = expfmt.NewEncoder(b, expfmt.NewFormat(expfmt.TypeOpenMetrics)).Encode(f)
 		b.WriteString("\n")
 	}
 	return b.String()

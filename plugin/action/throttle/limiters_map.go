@@ -9,13 +9,13 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 
 	"github.com/ozontech/file.d/logger"
+	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/xredis"
 )
@@ -43,10 +43,12 @@ type limiterWithGen struct {
 }
 
 func newLimiterWithGen(lim limiter, gen int64) *limiterWithGen {
-	return &limiterWithGen{
+	lwg := &limiterWithGen{
 		limiter: lim,
-		gen:     atomic.NewInt64(gen),
+		gen:     &atomic.Int64{},
 	}
+	lwg.gen.Store(gen)
+	return lwg
 }
 
 // limiterConfig configuration for creation of new limiters.
@@ -81,7 +83,7 @@ type limitersMapConfig struct {
 	limiterCfg *limiterConfig
 
 	// metrics
-	mapSizeMetric     prometheus.Gauge
+	mapSizeMetric     *metric.Gauge
 	limitDistrMetrics *limitDistributionMetrics
 }
 
@@ -104,7 +106,7 @@ type limitersMap struct {
 	limiterCfg *limiterConfig
 
 	// metrics
-	mapSizeMetric     prometheus.Gauge
+	mapSizeMetric     *metric.Gauge
 	limitDistrMetrics *limitDistributionMetrics
 }
 
@@ -114,7 +116,7 @@ func newLimitersMap(lmCfg limitersMapConfig, redisOpts *xredis.Options) *limiter
 		ctx:         lmCfg.ctx,
 		lims:        make(map[string]*limiterWithGen),
 		mu:          &sync.RWMutex{},
-		activeTasks: *atomic.NewUint32(0),
+		activeTasks: atomic.Uint32{},
 		curGen:      nowTs,
 		limitersExp: lmCfg.limitersExpiration.Microseconds(),
 		logger:      lmCfg.logger,
@@ -187,7 +189,7 @@ func (l *limitersMap) runSync(ctx context.Context, workerCount int, syncInterval
 	wg := sync.WaitGroup{}
 
 	jobs := make(chan limiter, workerCount)
-	for i := 0; i < workerCount; i++ {
+	for range workerCount {
 		go l.syncWorker(jobs, &wg)
 	}
 

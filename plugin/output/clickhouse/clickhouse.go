@@ -3,11 +3,14 @@ package clickhouse
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
@@ -17,9 +20,8 @@ import (
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
+	"github.com/ozontech/file.d/xtime"
 	"github.com/ozontech/file.d/xtls"
-	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -38,9 +40,16 @@ const (
 	outPluginType = "clickhouse"
 )
 
+var errNoAvailableClickhouseAddresses = errors.New("no available clickhouse addresses")
+
 type Clickhouse interface {
 	Close()
 	Do(ctx context.Context, query ch.Query) error
+}
+
+type instance struct {
+	addr Address
+	pool Clickhouse
 }
 
 type Plugin struct {
@@ -54,14 +63,24 @@ type Plugin struct {
 	query string
 
 	// TODO: support shards
-	instances []Clickhouse
-	requestID atomic.Int64
+	instances []instance
+	requestID atomic.Uint64
 
 	// plugin metrics
-	insertErrorsMetric prometheus.Counter
-	queriesCountMetric prometheus.Counter
+	insertErrorsMetric    *metric.Counter
+	queriesCountMetric    *metric.Counter
+	bannedEndpointsMetric *metric.Gauge
 
 	router *pipeline.Router
+
+	compression ch.Compression
+	tlsConfig   *tls.Config
+
+	cbEnabled    bool
+	poolsByAddr  map[Address]Clickhouse
+	bannedHosts  map[Address]time.Time
+	pendingHosts map[Address]struct{}
+	mu           sync.RWMutex
 }
 
 type Setting struct {
@@ -98,7 +117,7 @@ const (
 
 type Address struct {
 	Addr   string `json:"addr"`
-	Weight int    `json:"weight"`
+	Weight *int   `json:"weight,omitempty"`
 }
 
 func (a *Address) UnmarshalJSON(b []byte) error {
@@ -106,9 +125,11 @@ func (a *Address) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 
+	defaultWeight := 1
+
 	switch b[0] {
 	case '"':
-		a.Weight = 1
+		a.Weight = &defaultWeight
 		return json.Unmarshal(b, &a.Addr)
 	case '{':
 		type tmpAddress Address
@@ -116,6 +137,9 @@ func (a *Address) UnmarshalJSON(b []byte) error {
 		dec := json.NewDecoder(bytes.NewReader(b))
 		dec.DisallowUnknownFields()
 		err := dec.Decode(&tmp)
+		if tmp.Weight == nil {
+			tmp.Weight = &defaultWeight
+		}
 		*a = Address(tmp)
 		return err
 	default:
@@ -330,6 +354,18 @@ type Config struct {
 	// > After this timeout batch will be sent even if batch isn't completed.
 	BatchFlushTimeout  cfg.Duration `json:"batch_flush_timeout" default:"200ms" parse:"duration"` // *
 	BatchFlushTimeout_ time.Duration
+
+	// > @3@4@5@6
+	// >
+	// > Period for which addresses will be banned in case of unavailability.
+	BanPeriod  cfg.Duration `json:"ban_period" default:"0s" parse:"duration"` // *
+	BanPeriod_ time.Duration
+
+	// > @3@4@5@6
+	// >
+	// > Interval for reconnecting to addresses that are unavailable during initialization.
+	ReconnectInterval  cfg.Duration `json:"reconnect_interval" default:"5s" parse:"duration"` // *
+	ReconnectInterval_ time.Duration
 }
 
 func init() {
@@ -346,12 +382,21 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	p.insertErrorsMetric = ctl.RegisterCounter("output_clickhouse_errors_total", "Total clickhouse insert errors")
 	p.queriesCountMetric = ctl.RegisterCounter("output_clickhouse_queries_count_total", "How many queries sent by clickhouse output plugin")
+	p.bannedEndpointsMetric = ctl.RegisterGauge("output_clickhouse_banned_endpoints", "Current number of endpoints banned by circuit breaker")
+	p.bannedEndpointsMetric.Set(0)
 }
 
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
 	p.logger = params.Logger.Desugar()
-
 	p.config = config.(*Config)
+
+	if len(p.config.Addresses) == 0 {
+		p.logger.Fatal("config.addresses can't be empty")
+	}
+
+	p.pendingHosts = make(map[Address]struct{}, len(p.config.Addresses))
+	p.poolsByAddr = make(map[Address]Clickhouse, len(p.config.Addresses))
+
 	p.registerMetrics(params.MetricCtl)
 	p.ctx, p.cancelFunc = context.WithCancel(context.Background())
 
@@ -361,6 +406,25 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	if p.config.InsertTimeout_ < 1 {
 		p.logger.Fatal("'db_request_timeout' can't be <1")
 	}
+	if p.config.ReconnectInterval_ < 1 {
+		p.logger.Fatal("'reconnect_interval' can't be <1")
+	}
+	if p.config.BanPeriod_ < 0 {
+		p.logger.Fatal("'ban_period' cant't be <0")
+	}
+
+	p.cbEnabled = p.config.BanPeriod_ > 0 && len(p.config.Addresses) > 1
+	logFields := []zap.Field{
+		zap.Duration("ban_period", p.config.BanPeriod_),
+		zap.Duration("reconnect_interval", p.config.ReconnectInterval_),
+		zap.Int("addresses_count", len(p.config.Addresses)),
+	}
+
+	logMsg := "circuit breaker disabled"
+	if p.cbEnabled {
+		logMsg = "circuit breaker enabled"
+	}
+	p.logger.Info(logMsg, logFields...)
 
 	schema, err := inferInsaneColInputs(p.config.Columns)
 	if err != nil {
@@ -376,57 +440,57 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 		p.config.InsertStrategy_ = StrategyInOrder
 	}
 
-	var compression ch.Compression
 	switch strings.ToLower(p.config.Compression) {
 	default:
 		fallthrough
 	case "disabled":
-		compression = ch.CompressionDisabled
+		p.compression = ch.CompressionDisabled
 	case "lz4":
-		compression = ch.CompressionLZ4
+		p.compression = ch.CompressionLZ4
 	case "zstd":
-		compression = ch.CompressionZSTD
+		p.compression = ch.CompressionZSTD
 	case "none":
-		compression = ch.CompressionNone
+		p.compression = ch.CompressionNone
 	}
 
-	var b xtls.ConfigBuilder
 	if p.config.CACert != "" {
 		b := xtls.NewConfigBuilder()
-		err := b.AppendCARoot(p.config.CACert)
-		if err != nil {
+		if err := b.AppendCARoot(p.config.CACert); err != nil {
 			p.logger.Fatal("can't append CA root", zap.Error(err))
 		}
+		p.tlsConfig = b.Build()
 	}
 
 	for _, addr := range p.config.Addresses {
-		addr.Addr = addrWithDefaultPort(addr.Addr, "9000")
-		pool, err := chpool.New(p.ctx, chpool.Options{
-			ClientOptions: ch.Options{
-				Logger:           p.logger.Named("driver"),
-				Address:          addr.Addr,
-				Database:         p.config.Database,
-				User:             p.config.User,
-				Password:         p.config.Password,
-				QuotaKey:         p.config.QuotaKey,
-				Compression:      compression,
-				Settings:         p.config.ClickhouseSettings.toProtoSettings(),
-				DialTimeout:      time.Second * 10,
-				TLS:              b.Build(),
-				HandshakeTimeout: time.Minute,
-			},
-			MaxConnLifetime:   p.config.MaxConnLifetime_,
-			MaxConnIdleTime:   p.config.MaxConnIdleTime_,
-			MaxConns:          p.config.MaxConns_,
-			MinConns:          p.config.MinConns_,
-			HealthCheckPeriod: p.config.HealthCheckPeriod_,
-		})
+		pool, err := p.createConnection(addr)
 		if err != nil {
-			p.logger.Fatal("create clickhouse connection pool", zap.Error(err), zap.String("addr", addr.Addr))
+			var netError net.Error
+			if errors.As(err, &netError) {
+				p.pendingHosts[addr] = struct{}{}
+			}
+			p.logger.Error("create clickhouse connection pool", zap.Error(err), zap.String("addr", addr.Addr))
+			continue
 		}
-		for j := 0; j < addr.Weight; j++ {
-			p.instances = append(p.instances, pool)
+		p.poolsByAddr[addr] = pool
+		for j := 0; j < *addr.Weight; j++ {
+			p.instances = append(p.instances, instance{
+				addr: addr,
+				pool: pool,
+			})
 		}
+	}
+
+	if len(p.instances) == 0 && p.config.FatalOnFailedInsert {
+		p.logger.Fatal("cannot start: no available clickhouse addresses in config")
+	}
+
+	if p.cbEnabled {
+		p.bannedHosts = make(map[Address]time.Time, len(p.config.Addresses))
+		go p.checkBannedHosts()
+	}
+
+	if len(p.pendingHosts) > 0 {
+		go p.checkPendingHosts()
 	}
 
 	batcherOpts := pipeline.BatcherOptions{
@@ -475,11 +539,111 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.batcher.Start(p.ctx)
 }
 
+func (p *Plugin) createConnection(addr Address) (*chpool.Pool, error) {
+	addr.Addr = addrWithDefaultPort(addr.Addr, "9000")
+	return chpool.New(p.ctx, chpool.Options{
+		ClientOptions: ch.Options{
+			Logger:           p.logger.Named("driver"),
+			Address:          addr.Addr,
+			Database:         p.config.Database,
+			User:             p.config.User,
+			Password:         p.config.Password,
+			QuotaKey:         p.config.QuotaKey,
+			Compression:      p.compression,
+			Settings:         p.config.ClickhouseSettings.toProtoSettings(),
+			DialTimeout:      time.Second * 10,
+			TLS:              p.tlsConfig,
+			HandshakeTimeout: time.Minute,
+		},
+		MaxConnLifetime:   p.config.MaxConnLifetime_,
+		MaxConnIdleTime:   p.config.MaxConnIdleTime_,
+		MaxConns:          p.config.MaxConns_,
+		MinConns:          p.config.MinConns_,
+		HealthCheckPeriod: p.config.HealthCheckPeriod_,
+	})
+}
+
+func (p *Plugin) checkPendingHosts() {
+	ticker := time.NewTicker(p.config.ReconnectInterval_)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+			if len(p.pendingHosts) == 0 {
+				return
+			}
+
+			for addr := range p.pendingHosts {
+				pool, err := p.createConnection(addr)
+				if err != nil {
+					p.logger.Error("failed to reconnect to pending host", zap.Error(err), zap.String("addr", addr.Addr))
+					continue
+				}
+
+				p.mu.Lock()
+				p.poolsByAddr[addr] = pool
+				for range *addr.Weight {
+					p.instances = append(p.instances, instance{
+						addr: addr,
+						pool: pool,
+					})
+				}
+				delete(p.pendingHosts, addr)
+				p.mu.Unlock()
+			}
+		}
+	}
+}
+
+func (p *Plugin) checkBannedHosts() {
+	ticker := time.NewTicker(p.config.ReconnectInterval_)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+			restoredAddresses := make([]string, 0, len(p.config.Addresses))
+			p.mu.Lock()
+			for addr, banUntil := range p.bannedHosts {
+				if !xtime.GetInaccurateTime().After(banUntil) {
+					continue
+				}
+				pool := p.poolsByAddr[addr]
+				for i := 0; i < *addr.Weight; i++ {
+					p.instances = append(p.instances, instance{
+						addr: addr,
+						pool: pool,
+					})
+				}
+				delete(p.bannedHosts, addr)
+				restoredAddresses = append(restoredAddresses, addr.Addr)
+			}
+			activeCount, bannedCount := len(p.instances), len(p.bannedHosts)
+			p.mu.Unlock()
+
+			if len(restoredAddresses) > 0 {
+				p.logger.Info("clickhouse hosts restored",
+					zap.Strings("addrs", restoredAddresses),
+					zap.Int("active_instances", activeCount),
+					zap.Int("banned_hosts", bannedCount),
+				)
+				p.bannedEndpointsMetric.Set(float64(bannedCount))
+			}
+		}
+	}
+}
+
 func (p *Plugin) Stop() {
 	p.cancelFunc()
 	p.batcher.Stop()
-	for _, clickhouse := range p.instances {
-		clickhouse.Close()
+
+	for _, pool := range p.poolsByAddr {
+		pool.Close()
 	}
 }
 
@@ -542,21 +706,57 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) err
 		}
 	})
 
+	p.mu.RLock()
+	attempts := len(p.instances)
+	p.mu.RUnlock()
+
 	var err error
-	for i := range p.instances {
-		requestID := p.requestID.Inc()
-		clickhouse := p.getInstance(requestID, i)
-		err = p.do(clickhouse, data.input)
+	if attempts == 0 {
+		p.logger.Warn("all clickhouse hosts banned, failing back to all hosts")
+		if err := p.fallbackInsert(data.input); err == nil {
+			return nil
+		}
+
+		if p.config.FatalOnFailedInsert {
+			p.logger.Fatal("cannot start: no available clickhouse addresses in config")
+		}
+
+		err = errNoAvailableClickhouseAddresses
+		p.insertErrorsMetric.Inc()
+		p.logger.Error("no available clickhouse addresses", zap.Error(err))
+
+		return err
+	}
+
+	for i := range attempts {
+		requestID := p.requestID.Add(1)
+
+		p.mu.RLock()
+		if len(p.instances) == 0 {
+			p.mu.RUnlock()
+			err = errNoAvailableClickhouseAddresses
+			break
+		}
+		instance := p.getInstance(requestID, i)
+		p.mu.RUnlock()
+
+		err = p.do(instance.pool, data.input)
 		if err == nil {
 			return nil
+		}
+
+		var netError net.Error
+		if errors.As(err, &netError) || errors.Is(err, context.DeadlineExceeded) {
+			p.banInstance(instance.addr, err)
 		}
 	}
 	if err != nil {
 		p.insertErrorsMetric.Inc()
-		p.logger.Error(
-			"an attempt to insert a batch failed",
-			zap.Error(err),
-		)
+		if errors.Is(err, errNoAvailableClickhouseAddresses) {
+			p.logger.Error("no available clickhouse addresses", zap.Error(err))
+		} else {
+			p.logger.Error("an attempt to insert a batch failed", zap.Error(err))
+		}
 	}
 
 	return err
@@ -574,13 +774,68 @@ func (p *Plugin) do(clickhouse Clickhouse, queryInput proto.Input) error {
 	})
 }
 
-func (p *Plugin) getInstance(requestID int64, retry int) Clickhouse {
+func (p *Plugin) fallbackInsert(input proto.Input) error {
+	lastErr := errNoAvailableClickhouseAddresses
+
+	for range len(p.config.Addresses) {
+		idx := int(p.requestID.Add(1) % uint64(len(p.config.Addresses)))
+		addr := p.config.Addresses[idx]
+
+		p.mu.RLock()
+		pool := p.poolsByAddr[addr]
+		p.mu.RUnlock()
+
+		if pool == nil {
+			continue
+		}
+
+		if err := p.do(pool, input); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+
+	return lastErr
+}
+
+func (p *Plugin) banInstance(addr Address, err error) {
+	if !p.cbEnabled {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	filtered := p.instances[:0]
+	for _, it := range p.instances {
+		if it.addr != addr {
+			filtered = append(filtered, it)
+		}
+	}
+
+	p.instances = filtered
+	p.bannedHosts[addr] = xtime.GetInaccurateTime().Add(p.config.BanPeriod_)
+	activeCount, bannedCount := len(p.instances), len(p.bannedHosts)
+
+	p.logger.Warn("clickhouse host banned",
+		zap.Error(err),
+		zap.String("addr", addr.Addr),
+		zap.Duration("ban_period", p.config.BanPeriod_),
+		zap.Int("active_instances", activeCount),
+		zap.Int("banned_hosts", bannedCount),
+	)
+
+	p.bannedEndpointsMetric.Set(float64(bannedCount))
+}
+
+func (p *Plugin) getInstance(requestID uint64, retry int) instance {
 	var instanceIdx int
 	switch p.config.InsertStrategy_ {
 	case StrategyInOrder:
 		instanceIdx = retry % len(p.instances)
 	case StrategyRoundRobin:
-		instanceIdx = int(requestID) % len(p.instances)
+		instanceIdx = int(requestID % uint64(len(p.instances)))
 	}
 	return p.instances[instanceIdx]
 }
