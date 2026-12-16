@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/ozontech/file.d/metric"
+	"github.com/ozontech/file.d/pipeline/doif"
 	"go.uber.org/zap"
 )
 
@@ -52,11 +53,13 @@ type ActionPluginParams struct {
 	PluginDefaultParams
 	Controller ActionPluginController
 	Logger     *zap.SugaredLogger
+	Index      int
 }
 
 type OutputPluginParams struct {
 	PluginDefaultParams
 	Controller OutputPluginController
+	Router     *Router
 	Logger     *zap.SugaredLogger
 }
 
@@ -75,6 +78,8 @@ type PluginStaticInfo struct {
 	// Every plugin can provide their own API through Endpoints.
 	Endpoints         map[string]func(http.ResponseWriter, *http.Request)
 	AdditionalActions []string // used only for input plugins, defines actions that should be run right after input plugin with input config
+	// TODO: maybe to OutputPluginStaticInfo cause uses by output and action plugins?
+	DeadQueueInfo *PluginStaticInfo
 }
 
 type PluginRuntimeInfo struct {
@@ -96,6 +101,8 @@ type ActionPluginStaticInfo struct {
 	MatchConditions  MatchConditions
 	MatchMode        MatchMode
 	MatchInvert      bool
+
+	DoIfChecker *doif.Checker
 }
 
 type ActionPluginInfo struct {

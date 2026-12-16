@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/ozontech/file.d/pipeline"
+	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/stretchr/testify/require"
-	insaneJSON "github.com/vitkovskii/insane-json"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -28,6 +28,7 @@ func TestLogger(t *testing.T) {
 	}
 
 	const pipelineName = "logd"
+	const pipelineAction = pipelineName + "_0"
 	p.Start(&c, &pipeline.ActionPluginParams{
 		PluginDefaultParams: pipeline.PluginDefaultParams{
 			PipelineName: pipelineName,
@@ -36,7 +37,7 @@ func TestLogger(t *testing.T) {
 	})
 
 	loggerByPipelineMu.Lock()
-	_, ok := loggerByPipeline[pipelineName]
+	_, ok := loggerByPipelineAction[pipelineAction]
 	r.True(ok)
 	loggerByPipelineMu.Unlock()
 

@@ -7,8 +7,7 @@ import (
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
-	"github.com/prometheus/client_golang/prometheus"
-	insaneJSON "github.com/vitkovskii/insane-json"
+	insaneJSON "github.com/ozontech/insane-json"
 )
 
 /*{ introduction
@@ -20,7 +19,7 @@ type Plugin struct {
 	re     *regexp.Regexp
 
 	// plugin metrics
-	eventNotMatchingPatternMetric *prometheus.CounterVec
+	eventNotMatchingPatternMetric *metric.Counter
 }
 
 // ! config-params
@@ -73,7 +72,7 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	sm := p.re.FindSubmatch(jsonNode.AsBytes())
 
 	if len(sm) == 0 {
-		p.eventNotMatchingPatternMetric.WithLabelValues().Inc()
+		p.eventNotMatchingPatternMetric.Inc()
 		return pipeline.ActionPass
 	}
 
@@ -96,7 +95,7 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 		root.AddFieldNoAlloc(root, pipeline.ByteToStringUnsafe(event.Buf[bl:len(event.Buf)])).MutateToBytes(sm[i])
 	}
 
-	event.Root.MergeWith(root.Node)
+	pipeline.MergeToRoot(event.Root, root.Node)
 
 	insaneJSON.Release(root)
 
@@ -104,5 +103,5 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
-	p.eventNotMatchingPatternMetric = ctl.RegisterCounter("action_parse_re2_event_not_matching_pattern", "Total events not matching pattern")
+	p.eventNotMatchingPatternMetric = ctl.RegisterCounter("action_parse_re2_event_not_matching_pattern_total", "Total events not matching pattern")
 }

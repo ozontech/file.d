@@ -3,15 +3,14 @@ package join
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/atomic"
 
 	"github.com/ozontech/file.d/cfg"
-	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/test"
 )
@@ -126,29 +125,25 @@ func TestSimpleJoin(t *testing.T) {
 	}
 
 	for _, tt := range cases {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
 			format := `{"log":"%s\n"}`
 			content := strings.ReplaceAll(tt.content, "# ===next===\n", "")
 			lines := make([]string, 0)
-			for _, line := range strings.Split(content, "\n") {
+			for line := range strings.SplitSeq(content, "\n") {
 				if line == "" {
 					continue
 				}
 				lines = append(lines, fmt.Sprintf(format, line))
 			}
 
-			config := &Config{
+			config := test.NewConfig(&Config{
 				Field:    "log",
 				Start:    cfg.Regexp(tt.startPat),
 				Continue: cfg.Regexp(tt.continuePat),
 				Negate:   tt.negate,
-			}
-
-			err := cfg.Parse(config, nil)
-			if err != nil {
-				logger.Panic(err.Error())
-			}
+			}, nil)
 
 			p, input, output := test.NewPipelineMock(
 				test.NewActionPluginStaticInfo(
@@ -163,13 +158,13 @@ func TestSimpleJoin(t *testing.T) {
 
 			inEvents := atomic.Int32{}
 			input.SetInFn(func() {
-				inEvents.Inc()
+				inEvents.Add(1)
 			})
 
 			outEvents := atomic.Int32{}
 			lastID := atomic.Uint64{}
 			output.SetOutFn(func(e *pipeline.Event) {
-				outEvents.Inc()
+				outEvents.Add(1)
 				id := lastID.Swap(e.SeqID)
 				if id != 0 && id >= e.SeqID {
 					panic("wrong id")
@@ -178,7 +173,7 @@ func TestSimpleJoin(t *testing.T) {
 
 			for i := 0; i < tt.iterations; i++ {
 				for m, line := range lines {
-					input.In(0, "test.log", int64(i*10000+m), []byte(line))
+					input.In(0, "test.log", test.NewOffset(int64(i*10000+m)), []byte(line))
 				}
 			}
 
@@ -231,11 +226,13 @@ func TestJoinAfterNilNode(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
 			formatNode := `{"log":"%s\n"}`
 			formatNilNode := `{"notlog":"%s\n"}`
 			content := strings.ReplaceAll(tt.content, "# ===next===\n", "")
 			lines := make([]string, 0)
-			for _, line := range strings.Split(content, "\n") {
+			for line := range strings.SplitSeq(content, "\n") {
 				if strings.HasPrefix(line, "NilNode:") {
 					lines = append(lines, fmt.Sprintf(formatNilNode, line))
 					continue
@@ -243,16 +240,11 @@ func TestJoinAfterNilNode(t *testing.T) {
 				lines = append(lines, fmt.Sprintf(formatNode, line))
 			}
 
-			config := &Config{
+			config := test.NewConfig(&Config{
 				Field:    "log",
 				Start:    cfg.Regexp(tt.startPat),
 				Continue: cfg.Regexp(tt.continuePat),
-			}
-
-			err := cfg.Parse(config, nil)
-			if err != nil {
-				logger.Panic(err.Error())
-			}
+			}, nil)
 
 			p, input, output := test.NewPipelineMock(
 				test.NewActionPluginStaticInfo(
@@ -267,13 +259,13 @@ func TestJoinAfterNilNode(t *testing.T) {
 
 			inEvents := atomic.Int32{}
 			input.SetInFn(func() {
-				inEvents.Inc()
+				inEvents.Add(1)
 			})
 
 			outEvents := atomic.Int32{}
 			lastID := atomic.Uint64{}
 			output.SetOutFn(func(e *pipeline.Event) {
-				outEvents.Inc()
+				outEvents.Add(1)
 				id := lastID.Swap(e.SeqID)
 				if id != 0 && id >= e.SeqID {
 					panic("wrong id")
@@ -282,7 +274,7 @@ func TestJoinAfterNilNode(t *testing.T) {
 
 			for i := 0; i < tt.iterations; i++ {
 				for m, line := range lines {
-					input.In(0, "test.log", int64(i*10000+m), []byte(line))
+					input.In(0, "test.log", test.NewOffset(int64(i*10000+m)), []byte(line))
 				}
 			}
 

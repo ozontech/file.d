@@ -1,14 +1,13 @@
 package convert_log_level
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/test"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/atomic"
 )
 
 func TestDo(t *testing.T) {
@@ -224,20 +223,22 @@ func TestDo(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.Name, func(t *testing.T) {
-			p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, &tc.Config, pipeline.MatchModeAnd, nil, false))
-			err := cfg.Parse(&tc.Config, nil)
-			require.NoError(t, err)
+			t.Parallel()
 
-			outCounter := atomic.NewInt32(int32(len(tc.In)))
+			config := test.NewConfig(&tc.Config, nil)
+			p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
+
+			outCounter := &atomic.Int32{}
+			outCounter.Store(int32(len(tc.In)))
 
 			var outEvents []string
 			output.SetOutFn(func(e *pipeline.Event) {
 				outEvents = append(outEvents, e.Root.EncodeToString())
-				outCounter.Dec()
+				outCounter.Add(-1)
 			})
 
 			for _, log := range tc.In {
-				input.In(0, "test.log", 0, []byte(log))
+				input.In(0, "test.log", test.NewOffset(0), []byte(log))
 			}
 
 			now := time.Now()

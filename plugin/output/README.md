@@ -7,6 +7,8 @@ It sends the event batches to Clickhouse database using
 
 File.d uses low level Go client - [ch-go](https://github.com/ClickHouse/ch-go) to provide these features.
 
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
 [More details...](plugin/output/clickhouse/README.md)
 ## devnull
 It provides an API to test pipelines and other plugins.
@@ -15,6 +17,8 @@ It provides an API to test pipelines and other plugins.
 ## elasticsearch
 It sends events into Elasticsearch. It uses `_bulk` API to send events in batches.
 If a network error occurs, the batch will infinitely try to be delivered to the random endpoint.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
 
 [More details...](plugin/output/elasticsearch/README.md)
 ## file
@@ -39,15 +43,38 @@ GELF messages are separated by null byte. Each message is a JSON with the follow
 Every field with an underscore prefix `_` will be treated as an extra field.
 Allowed characters in field names are letters, numbers, underscores, dashes, and dots.
 
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
 [More details...](plugin/output/gelf/README.md)
+## http
+It sends events to arbitrary HTTP endpoints. It uses POST requests to send events in batches.
+If a network error occurs, the batch will infinitely try to be delivered to the random endpoint.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
+[More details...](plugin/output/http/README.md)
 ## kafka
-It sends the event batches to kafka brokers using `sarama` lib.
+It sends the event batches to kafka brokers using `franz-go` lib.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
 
 [More details...](plugin/output/kafka/README.md)
+## loki
+It sends the logs batches to Loki using HTTP API.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
+[More details...](plugin/output/loki/README.md)
 ## postgres
 It sends the event batches to postgres db using pgx.
 
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
 [More details...](plugin/output/postgres/README.md)
+## prometheus
+It sends metrics to Prometheus using the remote write API. The plugin receives metric events from the pipeline (e.g., from the event_to_metrics action plugin) and forwards them to a Prometheus-compatible endpoint.
+
+[More details...](plugin/output/prometheus/README.md)
 ## s3
 Sends events to s3 output of one or multiple buckets.
 `bucket` is default bucket for events. Addition buckets can be described in `multi_buckets` section, example down here.
@@ -72,9 +99,9 @@ pipelines:
       type: http
       emulate_mode: "no"
       address: ":9200"
-      actions:
-        - type: json_decode
-          field: message
+	actions:
+	- type: json_decode
+		field: message
     output:
       type: s3
       file_config:
@@ -98,12 +125,12 @@ pipelines:
       type: http
       emulate_mode: "no"
       address: ":9200"
-      actions:
-        - type: json_decode
-          field: message
+	actions:
+	- type: json_decode
+		field: message
     output:
       type: s3
-      file_plugin:
+      file_config:
         retention_interval: 10s
       # endpoint, access_key, secret_key, bucket are required.
       endpoint: "s3.fake_host.org:80"
@@ -126,12 +153,142 @@ pipelines:
 ```
 
 [More details...](plugin/output/s3/README.md)
+## socket
+It sends events to a socket endpoint.
+Supports TCP, UDP, and Unix socket protocols.
+
+Events are sent in batches serialized as newline-delimited JSON by default, compatible with the socket input plugin.
+The delimiter used to separate messages is configurable and can be changed in the plugin configuration (default: `\n`).
+If a network error occurs, the batch will be retried according to the backoff settings.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
+[More details...](plugin/output/socket/README.md)
 ## splunk
 It sends events to splunk.
+
+By default it only stores original event under the "event" key according to the Splunk output format.
+
+If other fields are required it is possible to copy fields values from the original event to the other
+fields relative to the output json. Copies are not allowed directly to the root of output event or
+"event" field and any of its subfields.
+
+For example, timestamps and service name can be copied to provide additional meta data to the Splunk:
+
+```yaml
+copy_fields:
+  - from: ts
+  	to: time
+  - from: service
+  	to: fields.service_name
+```
+
+Here the plugin will lookup for "ts" and "service" fields in the original event and if they are present
+they will be copied to the output json starting on the same level as the "event" key. If the field is not
+found in the original event plugin will not populate new field in output json.
+
+In:
+
+```json
+{
+  "ts":"1723651045",
+  "service":"some-service",
+  "message":"something happened"
+}
+```
+
+Out:
+
+```json
+{
+  "event": {
+    "ts":"1723651045",
+    "service":"some-service",
+    "message":"something happened"
+  },
+  "time": "1723651045",
+  "fields": {
+    "service_name": "some-service"
+  }
+}
+```
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
 
 [More details...](plugin/output/splunk/README.md)
 ## stdout
 It writes events to stdout(also known as console).
 
 [More details...](plugin/output/stdout/README.md)
+
+## dead queue
+
+Failed events from the main pipeline are redirected to a dead-letter queue (DLQ) to prevent data loss and enable recovery.
+
+### Examples
+
+#### Dead queue to the reserve elasticsearch
+
+Consumes logs from a Kafka topic. Sends them to Elasticsearch (primary cluster). Fails over to a reserve ("dead-letter") Elasticsearch if the primary is unavailable.
+
+```yaml
+main_pipeline:
+  input:
+    type: kafka
+    brokers:
+      - kafka:9092
+    topics:
+      - logs
+  output:
+    type: elasticsearch
+    workers_count: 32
+    endpoints:
+      - http://elasticsearch-primary:9200
+    # route to reserve elasticsearch
+    deadqueue:
+      endpoints:
+        - http://elasticsearch-reserve:9200
+      type: elasticsearch
+```
+
+#### Dead queue with second kafka topic and low priority consumer
+
+Main Pipeline: Processes logs from Kafka → Elasticsearch. Failed events go to a dead-letter Kafka topic.
+
+Dead-Queue Pipeline: Re-processes failed events from the DLQ topic with lower priority.
+
+```yaml
+main_pipeline:
+  input:
+    type: kafka
+    brokers:
+      - kafka:9092
+    topics:
+      - logs
+  output:
+    type: elasticsearch
+    workers_count: 32
+    endpoints:
+      - http://elasticsearch:9200
+    # route to deadqueue pipeline
+    deadqueue:
+      brokers:
+      - kafka:9092
+      default_topic: logs-deadqueue
+      type: kafka
+
+deadqueue_pipeline:
+  input:
+    type: kafka
+    brokers:
+      - kafka:9092
+    topics:
+      - logs-deadqueue
+  output:
+    type: elasticsearch
+    workers_count: 1 # low priority
+    fatal_on_failed_insert: false
+    endpoints:
+      - http://elasticsearch:9200
+```
 <br>*Generated using [__insane-doc__](https://github.com/vitkovskii/insane-doc)*

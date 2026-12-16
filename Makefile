@@ -2,10 +2,14 @@ VERSION ?= $(shell git describe --abbrev=4 --dirty --always --tags)
 TIME := $(shell date '+%Y-%m-%d_%H:%M:%S')
 UPSTREAM_BRANCH ?= origin/master
 
+GOLANGCI_LINT_VER=v2.14.0
+GOOS ?= linux
+GOARCH ?= amd64
+
 .PHONY: build
-build: 
-	echo "Building for amd64..."
-	GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X github.com/ozontech/file.d/buildinfo.Version=${VERSION}" -o file.d ./cmd/file.d
+build:
+	echo "Building for $(GOOS) $(GOARCH)..."
+	go build -trimpath -ldflags "-X github.com/ozontech/file.d/buildinfo.Version=${VERSION}" -o file.d ./cmd/file.d
 
 .PHONY: cover
 cover:
@@ -27,8 +31,19 @@ test:
 
 .PHONY: test-e2e
 test-e2e:
-	go test ./cmd/ -v -count 1
-	go test ./e2e/... -v -count 1
+	go test ./e2e -tags=e2e_new -v -count 1
+
+.PHONY: test-e2e-docker-up
+test-e2e-docker-up:
+	for dc in $(shell find e2e -name 'docker-compose.yml') ; do \
+		docker compose -f $$dc up -d --wait; \
+	done
+
+.PHONY: test-e2e-docker-down
+test-e2e-docker-down:
+	for dc in $(shell find e2e -name 'docker-compose.yml') ; do \
+		docker compose -f $$dc down ; \
+	done
 
 .PHONY: bench-file
 bench-file:
@@ -40,7 +55,13 @@ gen-doc:
 
 .PHONY: lint
 lint:
-	go run github.com/golangci/golangci-lint/cmd/golangci-lint@latest run
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VER} run \
+		--config=.golangci.yml --timeout=5m --new-from-rev=origin/master
+
+.PHONY: lint-full
+lint-full:
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VER} run \
+		--config=.golangci.yml --timeout=5m
 
 .PHONY: mock
 mock:

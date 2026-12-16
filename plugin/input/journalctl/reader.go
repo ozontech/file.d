@@ -7,8 +7,9 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"syscall"
 
-	"github.com/prometheus/client_golang/prometheus"
+	"github.com/ozontech/file.d/metric"
 	"go.uber.org/zap"
 )
 
@@ -25,7 +26,7 @@ type journalReader struct {
 	args   []string
 
 	// reader metrics
-	readerErrorsMetric *prometheus.CounterVec
+	readerErrorsMetric *metric.Counter
 }
 
 func (r *journalReader) readLines(rd io.Reader, config *journalReaderConfig) {
@@ -47,13 +48,13 @@ func (r *journalReader) readLines(rd io.Reader, config *journalReaderConfig) {
 			break
 		}
 		if err != nil {
-			r.readerErrorsMetric.WithLabelValues().Inc()
+			r.readerErrorsMetric.Inc()
 			r.config.logger.Error(err.Error())
 			continue
 		}
 		_, err = config.output.Write(bytes)
 		if err != nil {
-			r.readerErrorsMetric.WithLabelValues().Inc()
+			r.readerErrorsMetric.Inc()
 			r.config.logger.Error(err.Error())
 		}
 
@@ -64,13 +65,13 @@ func (r *journalReader) readLines(rd io.Reader, config *journalReaderConfig) {
 	}
 }
 
-func newJournalReader(config *journalReaderConfig, readerErrorsCounter *prometheus.CounterVec) *journalReader {
+func newJournalReader(config *journalReaderConfig, readerErrorsCounter *metric.Counter) *journalReader {
 	res := &journalReader{
 		config:             config,
 		readerErrorsMetric: readerErrorsCounter,
 	}
 	res.args = []string{
-		"-o", "json",
+		"-o", "json", "-a",
 	}
 	if config.cursor != "" {
 		res.args = append(res.args, "-c", config.cursor)
@@ -94,10 +95,15 @@ func (r *journalReader) start() error {
 	}
 
 	go r.readLines(out, r.config)
+	go func() {
+		if err := r.cmd.Wait(); err != nil {
+			r.config.logger.Fatal("journalctl command exited with error", zap.Error(err))
+		}
+	}()
 
 	return nil
 }
 
 func (r *journalReader) stop() error {
-	return r.cmd.Process.Kill()
+	return r.cmd.Process.Signal(syscall.SIGTERM)
 }

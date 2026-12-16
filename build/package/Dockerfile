@@ -1,10 +1,11 @@
 ARG APP_IMAGE=ubuntu:latest
 
 # Build
-FROM --platform=$BUILDPLATFORM golang:1.21-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.1-alpine AS build
 
 ARG VERSION
 ARG BUILD_TIME
+ARG TARGETARCH
 
 WORKDIR /file.d
 
@@ -16,7 +17,7 @@ COPY . .
 
 ENV CGO_ENABLED 0
 ENV GOOS linux
-ENV GOARCH amd64
+ENV GOARCH ${TARGETARCH:-amd64}
 
 RUN go build -trimpath \
     -pgo default.pgo \
@@ -25,6 +26,19 @@ RUN go build -trimpath \
 
 # Deploy
 FROM $APP_IMAGE
+
+# Install systemd based on distribution
+RUN if [ -f /etc/debian_version ]; then \
+        apt-get update && apt-get install -y \
+        systemd \
+        && rm -rf /var/lib/apt/lists/* \
+        && apt-get clean; \
+    elif [ -f /etc/redhat-release ]; then \
+        dnf clean all || true && \
+        dnf update -y && dnf install -y \
+        systemd \
+        && dnf clean all; \
+    fi
 
 WORKDIR /file.d
 
