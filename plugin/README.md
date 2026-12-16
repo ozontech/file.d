@@ -188,6 +188,10 @@ It is only applicable for input plugins k8s and file.
 It adds field containing hostname to an event.
 
 [More details...](plugin/action/add_host/README.md)
+## cardinality
+Limits the cardinality of fields on events, drops events or just do nothing.
+
+[More details...](plugin/action/cardinality/README.md)
 ## convert_date
 It converts field date/time data to different format.
 
@@ -304,6 +308,13 @@ For example,
 This will log the first 10 events in a one second interval as-is.
 Following that, it will allow through every 5th event in that interval.
 
+If it is needed to log every entry, logger without sampling can be used,
+
+```yaml
+- type: debug
+  interval: 0s
+```
+
 
 [More details...](plugin/action/debug/README.md)
 ## decode
@@ -327,6 +338,14 @@ pipelines:
 ```
 
 [More details...](plugin/action/discard/README.md)
+## event_to_metrics
+Transforms events into metric format
+
+This plugin extracts values and labels from event fields and restructures the event into an array of metrics containing `name`, `type`, `value`, `timestamp`, `ttl`, and `labels`.
+
+**Important:** This action should be the last one in the pipeline, as it consumes events and does not pass them further.
+
+[More details...](plugin/action/event_to_metrics/README.md)
 ## flatten
 It extracts the object keys and adds them into the root with some prefix. If the provided field isn't an object, an event will be skipped.
 
@@ -755,6 +774,49 @@ If the value of the JSON field is not an array of objects, then the event will b
 It discards the events if pipeline throughput gets higher than a configured threshold.
 
 [More details...](plugin/action/throttle/README.md)
+## transform
+It transforms events with programs written in a small expression language.
+A single `transform` action can rename, reshape, parse and delete fields — work that
+otherwise takes a chain of single-purpose actions.
+
+**Example:**
+```yaml
+pipelines:
+  example_pipeline:
+    ...
+    actions:
+    - type: transform
+      source: |
+        # parse lines like "INFO 2025-05-25 11:11:11,222 [shard 1] compaction - done"
+        m = parse_regex(.log, r'^(?P<level>\S+)\s+(?P<time>\S+ \S+)\s+\[(?P<shard>[^\]]+)\]\s+(?P<operation>\S+)\s+-\s+(?P<message>.+)$')
+        if m != null {
+          .level = m.level
+          .time = m.time
+          .shard = m.shard
+          .operation = m.operation
+          .message = m.message
+          del .log
+        }
+    ...
+```
+
+The event `{"log":"INFO 2025-05-25 11:11:11,222 [shard 1] compaction - done"}` becomes:
+```json
+{
+  "level": "INFO",
+  "time": "2025-05-25 11:11:11,222",
+  "shard": "shard 1",
+  "operation": "compaction",
+  "message": "done"
+}
+```
+
+The program is compiled once at pipeline start; an invalid program fails fast at startup.
+A runtime error (e.g. a type error on a particular event) stops the program for that
+event only: the error is logged and the event continues down the pipeline, keeping
+the fields that were set before the error.
+
+[More details...](plugin/action/transform/README.md)
 
 # Outputs
 ## clickhouse
@@ -803,6 +865,13 @@ Allowed characters in field names are letters, numbers, underscores, dashes, and
 Supports [dead queue](/plugin/output/README.md#dead-queue).
 
 [More details...](plugin/output/gelf/README.md)
+## http
+It sends events to arbitrary HTTP endpoints. It uses POST requests to send events in batches.
+If a network error occurs, the batch will infinitely try to be delivered to the random endpoint.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
+[More details...](plugin/output/http/README.md)
 ## kafka
 It sends the event batches to kafka brokers using `franz-go` lib.
 
@@ -821,6 +890,10 @@ It sends the event batches to postgres db using pgx.
 Supports [dead queue](/plugin/output/README.md#dead-queue).
 
 [More details...](plugin/output/postgres/README.md)
+## prometheus
+It sends metrics to Prometheus using the remote write API. The plugin receives metric events from the pipeline (e.g., from the event_to_metrics action plugin) and forwards them to a Prometheus-compatible endpoint.
+
+[More details...](plugin/output/prometheus/README.md)
 ## s3
 Sends events to s3 output of one or multiple buckets.
 `bucket` is default bucket for events. Addition buckets can be described in `multi_buckets` section, example down here.
@@ -899,6 +972,17 @@ pipelines:
 ```
 
 [More details...](plugin/output/s3/README.md)
+## socket
+It sends events to a socket endpoint.
+Supports TCP, UDP, and Unix socket protocols.
+
+Events are sent in batches serialized as newline-delimited JSON by default, compatible with the socket input plugin.
+The delimiter used to separate messages is configurable and can be changed in the plugin configuration (default: `\n`).
+If a network error occurs, the batch will be retried according to the backoff settings.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
+[More details...](plugin/output/socket/README.md)
 ## splunk
 It sends events to splunk.
 

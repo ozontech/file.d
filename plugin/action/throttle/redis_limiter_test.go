@@ -314,10 +314,9 @@ func Test_updateKeyLimit(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			ctl := metric.NewCtl("test", prometheus.NewRegistry())
+			ctl := metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0)
 			lim := newRedisLimiter(
 				&limiterConfig{
 					ctx:                      ctx,
@@ -333,8 +332,8 @@ func Test_updateKeyLimit(t *testing.T) {
 				tt.args.keyLimitOverride,
 				tt.args.defaultLimit,
 				&limitDistributionMetrics{
-					EventsCount: metric.NewHeldCounterVec(ctl.RegisterCounterVec("test_count", "")),
-					EventsSize:  metric.NewHeldCounterVec(ctl.RegisterCounterVec("test_size", "")),
+					EventsCount: ctl.RegisterCounterVec("test_count", ""),
+					EventsSize:  ctl.RegisterCounterVec("test_size", ""),
 				},
 				time.Now,
 			)
@@ -462,7 +461,6 @@ func Test_decodeKeyLimitValue(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			gotLimit, gotDistr, err := decodeKeyLimitValue(tt.args.data, tt.args.valField, tt.args.distrField)

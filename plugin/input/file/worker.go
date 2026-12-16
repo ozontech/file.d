@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/pipeline/metadata"
@@ -244,8 +246,7 @@ func isNotFileBeingWritten(filePath string) bool {
 	}
 
 	// Check the output for write access
-	lines := strings.Split(string(output), "\n")
-	for _, line := range lines {
+	for line := range strings.SplitSeq(string(output), "\n") {
 		// Check if the line contains 'w' indicating write access
 		if strings.Contains(line, "w") {
 			return true // File is being written to
@@ -290,23 +291,23 @@ type metaInformation struct {
 }
 
 func newMetaInformation(filename, symlink string, inode inodeID, parseK8sMeta bool) (metaInformation, error) {
-	var metaData k8s_meta.K8sMetaInformation
-	var err error
+	var k8sMetadata *k8s_meta.K8sMetaInformation
 	if parseK8sMeta {
-		metaData, err = k8s_meta.NewK8sMetaInformation(symlink)
+		metaData, err := k8s_meta.NewK8sMetaInformation(symlink)
 		if err != nil {
 			metaData, err = k8s_meta.NewK8sMetaInformation(filename)
 			if err != nil {
 				return metaInformation{}, err
 			}
 		}
+		k8sMetadata = &metaData
 	}
 
 	return metaInformation{
 		filename:    filename,
 		symlink:     symlink,
 		inode:       uint64(inode),
-		k8sMetadata: &metaData,
+		k8sMetadata: k8sMetadata,
 	}, nil
 }
 
@@ -332,6 +333,24 @@ func (m metaInformation) GetData() map[string]any {
 	}
 
 	return data
+}
+
+func (m metaInformation) GetCacheKey() uint64 {
+	if m.k8sMetadata != nil {
+		return metadata.Hash(
+			m.k8sMetadata.PodName,
+			m.k8sMetadata.Namespace,
+			m.k8sMetadata.ContainerName,
+			m.k8sMetadata.GetPodStatus(),
+			m.k8sMetadata.GetUpdateTime().Format(time.RFC3339Nano),
+		)
+	}
+
+	return metadata.Hash(
+		m.filename,
+		m.symlink,
+		strconv.FormatUint(m.inode, 10),
+	)
 }
 
 /*{ meta-params

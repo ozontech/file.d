@@ -3,11 +3,10 @@ package file
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
-
-	"runtime"
 
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/metric"
@@ -33,7 +32,7 @@ func TestRefreshSymlinkOnBrokenLink(t *testing.T) {
 		panic(err.Error())
 	}
 	defer os.Remove(linkName)
-	ctl := metric.NewCtl("test", prometheus.NewRegistry())
+	ctl := metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0)
 	metrics := newMetricCollection(
 		ctl.RegisterCounter("worker1", "help_test"),
 		ctl.RegisterCounter("worker2", "help_test"),
@@ -166,10 +165,50 @@ func TestProviderWatcherPaths(t *testing.T) {
 				Include: []string{filepath.Join(currentDir, "/host*/*")},
 			},
 		},
+		{
+			name: "relative paths.include resolved to cwd",
+			config: &Config{
+				OffsetsFile: "offset.json",
+				Paths: Paths{
+					Include: []string{"./2025-12-16-cardinalty-sub-field/*-json.log"},
+					Exclude: []string{"./excluded/**"},
+				},
+			},
+			expectedPathes: Paths{
+				Include: []string{filepath.Join(currentDir, "2025-12-16-cardinalty-sub-field", "*-json.log")},
+				Exclude: []string{filepath.Join(currentDir, "excluded", "**")},
+			},
+		},
+		{
+			name: "absolute paths.include unchanged",
+			config: &Config{
+				OffsetsFile: "offset.json",
+				Paths: Paths{
+					Include: []string{"/var/log/access.log"},
+					Exclude: []string{"/var/log/payments/**"},
+				},
+			},
+			expectedPathes: Paths{
+				Include: []string{"/var/log/access.log"},
+				Exclude: []string{"/var/log/payments/**"},
+			},
+		},
+		{
+			name: "relative paths.include with leading glob",
+			config: &Config{
+				OffsetsFile: "offset.json",
+				Paths: Paths{
+					Include: []string{"**/*-json.log"},
+				},
+			},
+			expectedPathes: Paths{
+				Include: []string{filepath.Join(currentDir, "**", "*-json.log")},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctl := metric.NewCtl("test", prometheus.NewRegistry())
+			ctl := metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0)
 			config := tt.config
 			test.NewConfig(config, map[string]int{"gomaxprocs": runtime.GOMAXPROCS(0)})
 			metrics := newMetricCollection(
@@ -221,7 +260,7 @@ func TestEOFInfo(t *testing.T) {
 		e := &eofInfo{}
 		var wg sync.WaitGroup
 
-		for i := 0; i < 100; i++ {
+		for i := range 100 {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
@@ -239,7 +278,7 @@ func TestEOFInfo(t *testing.T) {
 		var wg sync.WaitGroup
 
 		// Start multiple goroutines writing different offsets
-		for i := 0; i < 100; i++ {
+		for i := range 100 {
 			wg.Add(1)
 			go func(offset int64) {
 				defer wg.Done()
