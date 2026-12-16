@@ -31,7 +31,7 @@ type nginxErrorDecoder struct {
 	params nginxErrorParams
 }
 
-func NewNginxErrorDecoder(params map[string]any) (Decoder, error) {
+func NewNginxErrorDecoder(params Params) (Decoder, error) {
 	p, err := extractNginxErrorParams(params)
 	if err != nil {
 		return nil, fmt.Errorf("can't extract params: %w", err)
@@ -186,10 +186,11 @@ func (d *nginxErrorDecoder) extractCustomFields(data []byte) ([]byte, map[string
 			break
 		}
 
-		value := field[idx+2:]
-		if len(value) > 0 {
-			value = bytes.Trim(value, `"`)
+		value := make([]byte, 0)
+		if len(field[idx+1:]) > 1 {
+			value = bytes.Trim(field[idx+2:], `"`)
 		}
+
 		fields[string(key)] = value
 		data = data[:sepIdx]
 	}
@@ -197,7 +198,7 @@ func (d *nginxErrorDecoder) extractCustomFields(data []byte) ([]byte, map[string
 	return data, fields
 }
 
-func extractNginxErrorParams(params map[string]any) (nginxErrorParams, error) {
+func extractNginxErrorParams(params Params) (nginxErrorParams, error) {
 	withCustomFields := false
 	if withCustomFieldsRaw, ok := params[nginxWithCustomFieldsParam]; ok {
 		withCustomFields, ok = withCustomFieldsRaw.(bool)

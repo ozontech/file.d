@@ -22,6 +22,7 @@ type buckets interface {
 
 	// for testing only
 	isSimple() bool
+	getDistrCount() int
 }
 
 func newBuckets(count, distributionSize int, interval time.Duration) buckets {
@@ -112,7 +113,7 @@ func (b *simpleBuckets) isEmpty(index int) bool {
 func (b *simpleBuckets) rebuild(currentTs, ts time.Time) int {
 	resetFn := func(count int) {
 		b.b = append(b.b[count:], b.b[:count]...)
-		for i := 0; i < count; i++ {
+		for i := range count {
 			b.reset(b.getCount() - 1 - i)
 		}
 	}
@@ -122,6 +123,10 @@ func (b *simpleBuckets) rebuild(currentTs, ts time.Time) int {
 
 func (b *simpleBuckets) isSimple() bool {
 	return true
+}
+
+func (b *simpleBuckets) getDistrCount() int {
+	return 0
 }
 
 type distributedBuckets struct {
@@ -134,7 +139,7 @@ func newDistributedBuckets(count, distributionSize int, interval time.Duration) 
 		bucketsMeta: newBucketsMeta(count, interval),
 		b:           make([]distributedBucket, count),
 	}
-	for i := 0; i < count; i++ {
+	for i := range count {
 		db.b[i] = newDistributedBucket(distributionSize)
 	}
 	return db
@@ -174,7 +179,7 @@ func (b *distributedBuckets) isEmpty(index int) bool {
 func (b *distributedBuckets) rebuild(currentTs, ts time.Time) int {
 	resetFn := func(count int) {
 		b.b = append(b.b[count:], b.b[:count]...)
-		for i := 0; i < count; i++ {
+		for i := range count {
 			b.reset(b.getCount() - 1 - i)
 		}
 	}
@@ -184,6 +189,13 @@ func (b *distributedBuckets) rebuild(currentTs, ts time.Time) int {
 
 func (b *distributedBuckets) isSimple() bool {
 	return false
+}
+
+func (b *distributedBuckets) getDistrCount() int {
+	if len(b.b) > 0 {
+		return len(b.b[0])
+	}
+	return 0
 }
 
 type distributedBucket []int64

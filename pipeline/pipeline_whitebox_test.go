@@ -1,14 +1,15 @@
 package pipeline
 
 import (
+	"sync/atomic"
 	"testing"
 
+	"github.com/ozontech/file.d/decoder"
 	"github.com/ozontech/file.d/pipeline/metadata"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/atomic"
+	"go.uber.org/zap"
 )
 
 // Can't use fake plugin here dye cycle import
@@ -23,15 +24,19 @@ func (p *TestInputPlugin) PassEvent(_ *Event) bool {
 
 func TestPipelineStreamEvent(t *testing.T) {
 	settings := &Settings{
-		Capacity:           5,
-		Decoder:            "json",
-		MetricHoldDuration: DefaultMetricHoldDuration,
+		Capacity: 5,
+		Decoder:  "json",
+		Metric: &MetricSettings{
+			HoldDuration:        DefaultMetricHoldDuration,
+			MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+		},
 	}
-	p := New("test", settings, prometheus.NewRegistry())
+	p := New("test", settings, prometheus.NewRegistry(), zap.NewNop())
 
 	streamID := StreamID(123123)
 	procs := int32(7)
-	p.procCount = atomic.NewInt32(procs)
+	p.procCount = &atomic.Int32{}
+	p.procCount.Store(procs)
 	p.input = &TestInputPlugin{}
 	event := newEvent()
 	event.SourceID = SourceID(streamID)
@@ -62,9 +67,12 @@ func TestCheckInputBytes(t *testing.T) {
 		{
 			name: "empty_input",
 			pipelineSettings: &Settings{
-				Capacity:           5,
-				Decoder:            "raw",
-				MetricHoldDuration: DefaultMetricHoldDuration,
+				Capacity: 5,
+				Decoder:  "raw",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 			},
 			input:  []byte(""),
 			wantOk: false,
@@ -72,9 +80,12 @@ func TestCheckInputBytes(t *testing.T) {
 		{
 			name: "only_newline",
 			pipelineSettings: &Settings{
-				Capacity:           5,
-				Decoder:            "raw",
-				MetricHoldDuration: DefaultMetricHoldDuration,
+				Capacity: 5,
+				Decoder:  "raw",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 			},
 			input:  []byte("\n"),
 			wantOk: false,
@@ -82,10 +93,13 @@ func TestCheckInputBytes(t *testing.T) {
 		{
 			name: "too_long_input",
 			pipelineSettings: &Settings{
-				Capacity:           5,
-				Decoder:            "raw",
-				MaxEventSize:       1,
-				MetricHoldDuration: DefaultMetricHoldDuration,
+				Capacity:     5,
+				Decoder:      "raw",
+				MaxEventSize: 1,
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 			},
 			input:  []byte("i'm longer than 1 byte"),
 			wantOk: false,
@@ -93,9 +107,12 @@ func TestCheckInputBytes(t *testing.T) {
 		{
 			name: "no_cutoff",
 			pipelineSettings: &Settings{
-				Capacity:           5,
-				Decoder:            "raw",
-				MetricHoldDuration: DefaultMetricHoldDuration,
+				Capacity: 5,
+				Decoder:  "raw",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 				MaxEventSize:       20,
 				CutOffEventByLimit: true,
 			},
@@ -106,9 +123,12 @@ func TestCheckInputBytes(t *testing.T) {
 		{
 			name: "cutoff_no_newline",
 			pipelineSettings: &Settings{
-				Capacity:           5,
-				Decoder:            "raw",
-				MetricHoldDuration: DefaultMetricHoldDuration,
+				Capacity: 5,
+				Decoder:  "raw",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 				MaxEventSize:       10,
 				CutOffEventByLimit: true,
 			},
@@ -120,9 +140,12 @@ func TestCheckInputBytes(t *testing.T) {
 		{
 			name: "cutoff_newline",
 			pipelineSettings: &Settings{
-				Capacity:           5,
-				Decoder:            "raw",
-				MetricHoldDuration: DefaultMetricHoldDuration,
+				Capacity: 5,
+				Decoder:  "raw",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 				MaxEventSize:       10,
 				CutOffEventByLimit: true,
 			},
@@ -135,7 +158,9 @@ func TestCheckInputBytes(t *testing.T) {
 
 	for _, tCase := range cases {
 		t.Run(tCase.name, func(t *testing.T) {
-			pipe := New("test_pipeline", tCase.pipelineSettings, prometheus.NewRegistry())
+			t.Parallel()
+
+			pipe := New("test_pipeline", tCase.pipelineSettings, prometheus.NewRegistry(), zap.NewNop())
 
 			data, cutoff, ok := pipe.checkInputBytes(tCase.input, "test", nil)
 
@@ -160,10 +185,13 @@ func TestCheckInputBytesMetric(t *testing.T) {
 		{
 			name: "from_source1",
 			pipelineSettings: &Settings{
-				Capacity:           5,
-				Decoder:            "raw",
-				MetricHoldDuration: DefaultMetricHoldDuration,
-				MaxEventSize:       1,
+				Capacity:     5,
+				Decoder:      "raw",
+				MaxEventSize: 1,
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 			},
 			sourceName: "test-source",
 			meta: metadata.MetaData{
@@ -179,9 +207,12 @@ func TestCheckInputBytesMetric(t *testing.T) {
 			pipelineSettings: &Settings{
 				Capacity:            5,
 				Decoder:             "raw",
-				MetricHoldDuration:  DefaultMetricHoldDuration,
 				MaxEventSize:        1,
 				SourceNameMetaField: "test",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 			},
 			sourceName: "test-source",
 			meta: metadata.MetaData{
@@ -197,9 +228,12 @@ func TestCheckInputBytesMetric(t *testing.T) {
 			pipelineSettings: &Settings{
 				Capacity:            5,
 				Decoder:             "raw",
-				MetricHoldDuration:  DefaultMetricHoldDuration,
 				MaxEventSize:        1,
 				SourceNameMetaField: "test",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
 			},
 			sourceName: "test-source",
 			meta: metadata.MetaData{
@@ -214,13 +248,59 @@ func TestCheckInputBytesMetric(t *testing.T) {
 
 	for _, tCase := range cases {
 		t.Run(tCase.name, func(t *testing.T) {
-			pipe := New("test_pipeline", tCase.pipelineSettings, prometheus.NewRegistry())
+			t.Parallel()
+
+			pipe := New("test_pipeline", tCase.pipelineSettings, prometheus.NewRegistry(), zap.NewNop())
 
 			pipe.checkInputBytes([]byte("some log"), tCase.sourceName, tCase.meta)
 
 			for k, v := range tCase.want {
-				require.Equal(t, v, testutil.ToFloat64(pipe.maxEventSizeExceededMetric.WithLabelValues(k)))
+				require.Equal(t, v, pipe.maxEventSizeExceededMetric.WithLabelValues(k).ToFloat64())
 			}
+		})
+	}
+}
+
+func TestSuggestDecoder(t *testing.T) {
+	tCases := []struct {
+		name         string
+		settings     *Settings
+		suggestType  decoder.Type
+		expectedType decoder.Type
+	}{
+		{
+			name: "first non-no suggestion wins when decoder is auto",
+			settings: &Settings{
+				Decoder: "auto",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
+			},
+			suggestType:  decoder.CRI,
+			expectedType: decoder.CRI,
+		},
+		{
+			name: "suggestion ignored when decoder is not auto",
+			settings: &Settings{
+				Decoder: "json",
+				Metric: &MetricSettings{
+					HoldDuration:        DefaultMetricHoldDuration,
+					MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+				},
+			},
+			suggestType:  decoder.CRI,
+			expectedType: decoder.JSON,
+		},
+	}
+
+	for _, tCase := range tCases {
+		t.Run(tCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := New("file_d", tCase.settings, prometheus.NewPedanticRegistry(), zap.NewNop())
+			p.SuggestDecoder(tCase.suggestType)
+			require.Equal(t, tCase.expectedType, p.decoderType)
 		})
 	}
 }

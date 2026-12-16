@@ -71,7 +71,7 @@ func TestPrivateOut(t *testing.T) {
 	pool := mockpool
 
 	ctx := context.Background()
-	var ctxMock = reflect.TypeOf((*context.Context)(nil)).Elem()
+	var ctxMock = reflect.TypeFor[context.Context]()
 
 	mockpool.EXPECT().Query(
 		gomock.AssignableToTypeOf(ctxMock),
@@ -90,7 +90,7 @@ func TestPrivateOut(t *testing.T) {
 		ctx:          ctx,
 	}
 
-	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry()))
+	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0))
 
 	batch := pipeline.NewPreparedBatch([]*pipeline.Event{{Root: root}})
 	p.out(nil, batch)
@@ -141,7 +141,7 @@ func TestPrivateOutWithRetry(t *testing.T) {
 	pool := mockpool
 
 	ctx := context.Background()
-	var ctxMock = reflect.TypeOf((*context.Context)(nil)).Elem()
+	var ctxMock = reflect.TypeFor[context.Context]()
 
 	mockpool.EXPECT().Query(
 		gomock.AssignableToTypeOf(ctxMock),
@@ -160,7 +160,7 @@ func TestPrivateOutWithRetry(t *testing.T) {
 		ctx:          ctx,
 	}
 
-	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry()))
+	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0))
 
 	batch := pipeline.NewPreparedBatch([]*pipeline.Event{{Root: root}})
 	p.out(nil, batch)
@@ -213,7 +213,7 @@ func TestPrivateOutNoGoodEvents(t *testing.T) {
 		logger:       testLogger,
 	}
 
-	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry()))
+	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0))
 
 	batch := pipeline.NewPreparedBatch([]*pipeline.Event{{Root: root}})
 	p.out(nil, batch)
@@ -274,7 +274,7 @@ func TestPrivateOutDeduplicatedEvents(t *testing.T) {
 	pool := mockpool
 
 	ctx := context.Background()
-	var ctxMock = reflect.TypeOf((*context.Context)(nil)).Elem()
+	var ctxMock = reflect.TypeFor[context.Context]()
 
 	mockpool.EXPECT().Query(
 		gomock.AssignableToTypeOf(ctxMock),
@@ -293,7 +293,7 @@ func TestPrivateOutDeduplicatedEvents(t *testing.T) {
 		ctx:          ctx,
 	}
 
-	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry()))
+	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0))
 
 	batch := pipeline.NewPreparedBatch([]*pipeline.Event{
 		{Root: root},
@@ -359,7 +359,7 @@ func TestPrivateOutWrongTypeInField(t *testing.T) {
 		logger:       testLogger,
 	}
 
-	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry()))
+	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0))
 
 	batch := pipeline.NewPreparedBatch([]*pipeline.Event{{Root: root}})
 	p.out(nil, batch)
@@ -444,7 +444,7 @@ func TestPrivateOutFewUniqueEventsYetWithDeduplicationEventsAnpooladEvents(t *te
 	pool := mockpool
 
 	ctx := context.Background()
-	var ctxMock = reflect.TypeOf((*context.Context)(nil)).Elem()
+	var ctxMock = reflect.TypeFor[context.Context]()
 
 	mockpool.EXPECT().Query(
 		gomock.AssignableToTypeOf(ctxMock),
@@ -464,7 +464,7 @@ func TestPrivateOutFewUniqueEventsYetWithDeduplicationEventsAnpooladEvents(t *te
 		ctx:          ctx,
 	}
 
-	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry()))
+	p.registerMetrics(metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0))
 
 	batch := pipeline.NewPreparedBatch([]*pipeline.Event{
 		{Root: root},

@@ -3,6 +3,7 @@ package throttle
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 
 	"github.com/ozontech/file.d/cfg"
@@ -11,8 +12,8 @@ import (
 
 type limitDistributionMetrics struct {
 	CustomLabels []string
-	EventsCount  metric.HeldCounterVec
-	EventsSize   metric.HeldCounterVec
+	EventsCount  *metric.CounterVec
+	EventsSize   *metric.CounterVec
 }
 
 type limitDistributionRatio struct {
@@ -124,9 +125,7 @@ func (ld *limitDistributions) copy() limitDistributions {
 	copy(distributionsCopy, ld.distributions)
 
 	idxByKeyCopy := make(map[string]int, len(ld.idxByKey))
-	for k, v := range ld.idxByKey {
-		idxByKeyCopy[k] = v
-	}
+	maps.Copy(idxByKeyCopy, ld.idxByKey)
 
 	return limitDistributions{
 		field:           fieldCopy,
@@ -134,5 +133,32 @@ func (ld *limitDistributions) copy() limitDistributions {
 		idxByKey:        idxByKeyCopy,
 		defDistribution: ld.defDistribution,
 		enabled:         ld.enabled,
+	}
+}
+
+func (ld *limitDistributions) getCfg() limitDistributionCfg {
+	field := cfg.BuildFieldSelector(ld.field)
+
+	ratioMap := make(map[float64][]string)
+	for value, idx := range ld.idxByKey {
+		if idx < 0 || idx >= len(ld.distributions) {
+			continue
+		}
+		ratio := ld.distributions[idx].ratio
+		ratioMap[ratio] = append(ratioMap[ratio], value)
+	}
+
+	ratios := make([]limitDistributionRatio, 0, len(ratioMap))
+	for ratio, values := range ratioMap {
+		ratios = append(ratios, limitDistributionRatio{
+			Ratio:  ratio,
+			Values: values,
+		})
+	}
+
+	return limitDistributionCfg{
+		Field:   field,
+		Ratios:  ratios,
+		Enabled: ld.enabled,
 	}
 }

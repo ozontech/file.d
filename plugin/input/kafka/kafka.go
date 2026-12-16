@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/ozontech/file.d/cfg"
@@ -9,7 +10,7 @@ import (
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/pipeline/metadata"
-	"github.com/prometheus/client_golang/prometheus"
+	"github.com/ozontech/file.d/xoauth"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.uber.org/zap"
 )
@@ -47,19 +48,20 @@ pipelines:
 
 type Plugin struct {
 	config     *Config
-	logger     *zap.SugaredLogger
-	client     *kgo.Client
-	cancel     context.CancelFunc
+	logger     *zap.Logger
 	controller pipeline.InputPluginController
-	idByTopic  map[string]int
 
-	// plugin metrics
-	commitErrorsMetric  prometheus.Counter
-	consumeErrorsMetric prometheus.Counter
-
+	client        *kgo.Client
+	s             *splitConsume
+	tokenSource   xoauth.TokenSource
 	metaTemplater *metadata.MetaTemplater
 
-	s *splitConsume
+	ctx        context.Context
+	cancelFunc context.CancelFunc
+
+	// plugin metrics
+	commitErrorsMetric  *metric.Counter
+	consumeErrorsMetric *metric.Counter
 }
 
 type OffsetType byte
@@ -108,7 +110,7 @@ type Config struct {
 	// > MaxConcurrentFetches sets the maximum number of fetch requests to allow in
 	// > flight or buffered at once, overriding the unbounded (i.e. number of
 	// > brokers) default.
-	MaxConcurrentFetches int `json:"max_concurrent_fetches" default:"0"` // *
+	MaxConcurrentFetches int `json:"max_concurrent_fetches" default:"-1"` // *
 
 	// > @3@4@5@6
 	// >
@@ -177,7 +179,7 @@ type Config struct {
 	// > @3@4@5@6
 	// >
 	// > SASL mechanism to use.
-	SaslMechanism string `json:"sasl_mechanism" default:"SCRAM-SHA-512" options:"PLAIN|SCRAM-SHA-256|SCRAM-SHA-512|AWS_MSK_IAM"` // *
+	SaslMechanism string `json:"sasl_mechanism" default:"SCRAM-SHA-512" options:"PLAIN|SCRAM-SHA-256|SCRAM-SHA-512|AWS_MSK_IAM|OAUTHBEARER"` // *
 
 	// > @3@4@5@6
 	// >
@@ -188,6 +190,29 @@ type Config struct {
 	// >
 	// > SASL password.
 	SaslPassword string `json:"sasl_password" default:"password"` // *
+
+	// > @3@4@5@6
+	// >
+	// > SASL OAUTHBEARER config. It works only if `sasl_mechanism:"OAUTHBEARER"`.
+	// >> There are 2 options - a static token or a dynamically updated.
+	// >
+	// > `OAuthConfig` params:
+	// > * **`token`** *`string`* - static token
+	// >
+	// > * **`client_id`** *`string`* - client ID
+	// > * **`client_secret`** *`string`* - client secret
+	// > * **`token_url`** *`string`* - resource server's token endpoint URL
+	// > * **`scopes`** *`[]string`* - optional requested permissions
+	// > * **`auth_style`** *`string`* *`default=params`* *`options=params|header`* - specifies how the endpoint wants the client ID & client secret sent
+	// >
+	// > * **`tls`** *`TLSConfig`* - tls config
+	// >
+	// > `TLSConfig` params:
+	// > * **`ca_cert`** *`string`* - path or content of a PEM-encoded CA file
+	// > * **`client_cert`** *`string`* - path or content of a PEM-encoded client certificate file
+	// > * **`client_key`** *`string`* - path or content of a PEM-encoded client key file
+	// > * **`insecure`** *`bool`* - if set, the token issuer will skip SSL/TLS verification
+	SaslOAuth cfg.KafkaClientOAuthConfig `json:"sasl_oauth" child:"true"` // *
 
 	// > @3@4@5@6
 	// >
@@ -242,6 +267,7 @@ func (c *Config) GetSaslConfig() cfg.KafkaClientSaslConfig {
 		SaslMechanism: c.SaslMechanism,
 		SaslUsername:  c.SaslUsername,
 		SaslPassword:  c.SaslPassword,
+		SaslOAuth:     c.SaslOAuth,
 	}
 }
 
@@ -271,64 +297,89 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
 	p.controller = params.Controller
-	p.logger = params.Logger
+	p.logger = params.Logger.Desugar()
 	p.config = config.(*Config)
 	p.registerMetrics(params.MetricCtl)
+	p.ctx, p.cancelFunc = context.WithCancel(context.Background())
+
+	p.logger.Info("starting")
 
 	if len(p.config.Meta) > 0 {
 		p.metaTemplater = metadata.NewMetaTemplater(
 			p.config.Meta,
-			p.logger.Desugar(),
+			p.logger,
 			params.PipelineSettings.MetaCacheSize,
 		)
 	}
 
-	p.idByTopic = make(map[string]int, len(p.config.Topics))
+	idByTopic := make(map[string]int, len(p.config.Topics))
 	for i, topic := range p.config.Topics {
-		p.idByTopic[topic] = i
+		idByTopic[topic] = i
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	p.cancel = cancel
 	p.s = &splitConsume{
-		consumers:              make(map[tp]*pconsumer),
+		consumers:              make(map[partitionTopic]*pconsumer),
 		bufferSize:             p.config.ChannelBufferSize,
 		maxConcurrentConsumers: p.config.MaxConcurrentConsumers,
-		idByTopic:              p.idByTopic,
+		idByTopic:              idByTopic,
 		controller:             p.controller,
-		logger:                 p.logger.Desugar(),
+		logger:                 p.logger,
 		metaTemplater:          p.metaTemplater,
+		commitErrorsMetric:     p.commitErrorsMetric,
 		consumeErrorsMetric:    p.consumeErrorsMetric,
 	}
-	p.client = NewClient(p.config, p.logger.Desugar(), p.s)
+
+	var err error
+	p.tokenSource, err = cfg.GetKafkaClientOAuthTokenSource(p.ctx, p.config)
+	if err != nil {
+		p.logger.Fatal("can't create oauth token source", zap.Error(err))
+	}
+
+	p.client = NewClient(p.ctx, p.config, p.logger, p.s, p.tokenSource)
+
 	p.controller.UseSpread()
 	p.controller.DisableStreams()
 
-	go p.s.consume(ctx, p.client)
+	go p.s.consume(p.ctx, p.client)
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
-	p.commitErrorsMetric = ctl.RegisterCounter("input_kafka_commit_errors", "Number of kafka commit errors")
-	p.consumeErrorsMetric = ctl.RegisterCounter("input_kafka_consume_errors", "Number of kafka consume errors")
+	p.commitErrorsMetric = ctl.RegisterCounter("input_kafka_commit_errors_total", "Number of kafka commit errors")
+	p.consumeErrorsMetric = ctl.RegisterCounter("input_kafka_consume_errors_total", "Number of kafka consume errors")
 }
 
 func (p *Plugin) Stop() {
-	p.logger.Infof("Stopping")
-	err := p.client.CommitMarkedOffsets(context.Background())
+	p.logger.Info("stopping")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err := p.client.CommitMarkedOffsets(ctx)
 	if err != nil {
 		p.commitErrorsMetric.Inc()
-		p.logger.Errorf("can't commit marked offsets: %s", err.Error())
+		p.logger.Error("can't commit marked offsets", zap.Error(err))
 	}
+
 	p.client.Close()
-	p.cancel()
+
+	if p.tokenSource != nil {
+		p.tokenSource.Stop()
+	}
+
+	p.cancelFunc()
 }
 
 func (p *Plugin) Commit(event *pipeline.Event) {
 	index, partition := disassembleSourceID(event.SourceID)
 
+	topic := p.config.Topics[index]
+	if !p.s.Owns(topic, partition) {
+		return
+	}
+
 	offset := disassembleOffset(event.Offset)
 	offsets := map[string]map[int32]kgo.EpochOffset{
-		p.config.Topics[index]: {partition: offset},
+		topic: {partition: offset},
 	}
 	p.client.MarkCommitOffsets(offsets)
 }
@@ -344,13 +395,18 @@ func disassembleSourceID(sourceID pipeline.SourceID) (index int, partition int32
 	return
 }
 
+// assembleOffset packs the record offset and leader epoch into a single int64
+// by shifting the offset left by 16 bits and placing the epoch in the low 16
+// bits. The epoch is stored offset by +1 so that an absent epoch (LeaderEpoch
+// == -1) is representable: it decodes back to -1 via disassembleOffset.
+// This encoding is valid for -1 <= LeaderEpoch <= 65534.
 func assembleOffset(message *kgo.Record) int64 {
-	return message.Offset<<16 + int64(message.LeaderEpoch)
+	return message.Offset<<16 + int64(message.LeaderEpoch+1)
 }
 
 func disassembleOffset(assembledOffset int64) kgo.EpochOffset {
 	offset := assembledOffset >> 16
-	epoch := int32(assembledOffset & 0xFFFF)
+	epoch := int32(assembledOffset&0xFFFF) - 1
 
 	return kgo.EpochOffset{
 		Offset: offset + 1,
@@ -367,6 +423,7 @@ type metaInformation struct {
 	topic     string
 	partition int32
 	offset    int64
+	timestamp time.Time
 }
 
 func newMetaInformation(message *kgo.Record) metaInformation {
@@ -374,6 +431,7 @@ func newMetaInformation(message *kgo.Record) metaInformation {
 		topic:     message.Topic,
 		partition: message.Partition,
 		offset:    message.Offset,
+		timestamp: message.Timestamp,
 	}
 }
 
@@ -382,7 +440,16 @@ func (m metaInformation) GetData() map[string]any {
 		"topic":     m.topic,
 		"partition": m.partition,
 		"offset":    m.offset,
+		"timestamp": m.timestamp,
 	}
+}
+
+func (m metaInformation) GetCacheKey() uint64 {
+	return metadata.Hash(
+		m.topic,
+		strconv.FormatInt(int64(m.partition), 10),
+		strconv.FormatInt(m.offset, 10),
+	)
 }
 
 /*{ meta-params
@@ -391,4 +458,8 @@ func (m metaInformation) GetData() map[string]any {
 **`partition`**
 
 **`offset`**
+
+**`timestamp`**  *`time.Time`*
+
+Record timestamp. In templates you can use `time.Time` methods, e.g. `{{ .timestamp.Unix }}` or `{{ .timestamp.Format "2006-01-02T15:04:05Z07:00" }}`.
 }*/

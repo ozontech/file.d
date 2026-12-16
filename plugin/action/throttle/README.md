@@ -118,14 +118,36 @@ For this config and the `default_limit=100`:
 
 <br>
 
+**`client_type`** *`string`* *`default=base`* *`options=base|ring|cluster`* 
+
+Redis client type.
+
+<br>
+
 **`endpoint`** *`string`* 
 
+Аddresses of redis server, separated by `,`. Address format: HOST:PORT.
 
 <br>
 
 **`password`** *`string`* 
 
 Password to redis server.
+
+<br>
+
+**`read_only_routing`** *`string`* *`default=off`* *`options=off|latency|random`* 
+
+Read only routing. Only for `client_type: cluster`.
+- `off` - Disable read-only commands on slave nodes
+- `latency` - Allows routing read-only commands to the closest master or slave node
+- `random` - Allows routing read-only commands to the random master or slave node
+
+<br>
+
+**`pool_size`** *`int`* *`default=3`* 
+
+Defines redis pool size. It's allow to manage the number of connections to redis server.
 
 <br>
 
@@ -202,6 +224,21 @@ Distribution object example:
 }
 ```
 > If `limiter_value_field` and `limiter_distribution_field` not set, distribution will not be stored.
+
+<br>
+
+**`limits_file`** *`string`* 
+
+The filename to store current log limits. Limits are loaded only on initialization
+> It's a `json` file. You can modify it manually. But the limit from the file will disappear if redis is available and it has a different value for this limit
+
+> ⚠ **Experimental feature**
+
+<br>
+
+**`limits_save_interval`** *`cfg.Duration`* *`default=3s`* 
+
+Defines the interval between each saving of log limits in file
 
 <br>
 

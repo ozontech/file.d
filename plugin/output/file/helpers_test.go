@@ -9,6 +9,7 @@ import (
 	"github.com/ozontech/file.d/plugin/input/fake"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/zap"
 )
 
 func createFile(t *testing.T, fileName string, data *[]byte) *os.File {
@@ -50,14 +51,19 @@ func newPipeline(t *testing.T, configOutput *Config) *pipeline.Pipeline {
 	settings := &pipeline.Settings{
 		Capacity:            4096,
 		MaintenanceInterval: time.Second * 10,
-		AntispamThreshold:   0,
-		AvgEventSize:        2048,
-		StreamField:         "stream",
-		Decoder:             "json",
-		MetricHoldDuration:  pipeline.DefaultMetricHoldDuration,
+		Antispam: pipeline.AntispamSettings{
+			Threshold: pipeline.DefaultAntispamThreshold,
+		},
+		AvgEventSize: 2048,
+		StreamField:  "stream",
+		Decoder:      "json",
+		Metric: &pipeline.MetricSettings{
+			HoldDuration:        pipeline.DefaultMetricHoldDuration,
+			MaxLabelValueLength: pipeline.DefaultMetricMaxLabelValueLength,
+		},
 	}
 
-	p := pipeline.New("test_pipeline", settings, prometheus.NewRegistry())
+	p := pipeline.New("test_pipeline", settings, prometheus.NewRegistry(), zap.NewNop())
 	p.DisableParallelism()
 	p.EnableEventLog()
 

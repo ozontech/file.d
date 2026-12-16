@@ -7,7 +7,6 @@ import (
 
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/metric"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 type BatchStatus byte
@@ -16,6 +15,7 @@ const (
 	BatchStatusNotReady BatchStatus = iota
 	BatchStatusMaxSizeExceeded
 	BatchStatusTimeoutExceeded
+	BatchStatusInDeadQueue
 )
 
 type Batch struct {
@@ -125,11 +125,12 @@ type Batcher struct {
 	outSeq    int64
 	commitSeq int64
 
-	batchOutFnSeconds    prometheus.Observer
-	commitWaitingSeconds prometheus.Observer
-	workersInProgress    prometheus.Gauge
-	batchesDoneByMaxSize prometheus.Counter
-	batchesDoneByTimeout prometheus.Counter
+	batchOutFnSeconds        *metric.Histogram
+	commitWaitingSeconds     *metric.Histogram
+	workersInProgress        *metric.Gauge
+	batchesDoneByMaxSize     *metric.Counter
+	batchesDoneByTimeout     *metric.Counter
+	batchesRoutedToDeadQueue *metric.Counter
 }
 
 type (
@@ -157,22 +158,23 @@ func NewBatcher(opts BatcherOptions) *Batcher { // nolint: gocritic // hugeParam
 
 	freeBatches := make(chan *Batch, opts.Workers)
 	fullBatches := make(chan *Batch, opts.Workers)
-	for i := 0; i < opts.Workers; i++ {
+	for range opts.Workers {
 		freeBatches <- newBatch(opts.BatchSizeCount, opts.BatchSizeBytes, opts.FlushTimeout)
 	}
 
 	seqMu := &sync.Mutex{}
 	return &Batcher{
-		seqMu:                seqMu,
-		cond:                 sync.NewCond(seqMu),
-		freeBatches:          freeBatches,
-		fullBatches:          fullBatches,
-		opts:                 opts,
-		batchOutFnSeconds:    ctl.RegisterHistogram("batcher_out_fn_seconds", "", metric.SecondsBucketsLong),
-		commitWaitingSeconds: ctl.RegisterHistogram("batcher_commit_waiting_seconds", "", metric.SecondsBucketsDetailed),
-		workersInProgress:    ctl.RegisterGauge("batcher_workers_in_progress", ""),
-		batchesDoneByMaxSize: jobsDone.WithLabelValues("max_size_exceeded"),
-		batchesDoneByTimeout: jobsDone.WithLabelValues("timeout_exceeded"),
+		seqMu:                    seqMu,
+		cond:                     sync.NewCond(seqMu),
+		freeBatches:              freeBatches,
+		fullBatches:              fullBatches,
+		opts:                     opts,
+		batchOutFnSeconds:        ctl.RegisterHistogram("batcher_out_fn_seconds", "", metric.SecondsBucketsLong),
+		commitWaitingSeconds:     ctl.RegisterHistogram("batcher_commit_waiting_seconds", "", metric.SecondsBucketsDetailed),
+		workersInProgress:        ctl.RegisterGauge("batcher_workers_in_progress", ""),
+		batchesDoneByMaxSize:     jobsDone.WithLabelValues("max_size_exceeded"),
+		batchesDoneByTimeout:     jobsDone.WithLabelValues("timeout_exceeded"),
+		batchesRoutedToDeadQueue: jobsDone.WithLabelValues("routed_in_deadqueue"),
 	}
 }
 
@@ -183,7 +185,7 @@ func (b *Batcher) Start(ctx context.Context) {
 	}()
 
 	b.workersWg.Add(b.opts.Workers)
-	for i := 0; i < b.opts.Workers; i++ {
+	for range b.opts.Workers {
 		go b.work()
 	}
 
@@ -220,6 +222,8 @@ func (b *Batcher) work() {
 			b.batchesDoneByMaxSize.Inc()
 		case BatchStatusTimeoutExceeded:
 			b.batchesDoneByTimeout.Inc()
+		case BatchStatusInDeadQueue:
+			b.batchesRoutedToDeadQueue.Inc()
 		default:
 			logger.Panic("unreachable")
 		}

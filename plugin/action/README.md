@@ -9,6 +9,10 @@ It is only applicable for input plugins k8s and file.
 It adds field containing hostname to an event.
 
 [More details...](plugin/action/add_host/README.md)
+## cardinality
+Limits the cardinality of fields on events, drops events or just do nothing.
+
+[More details...](plugin/action/cardinality/README.md)
 ## convert_date
 It converts field date/time data to different format.
 
@@ -125,6 +129,13 @@ For example,
 This will log the first 10 events in a one second interval as-is.
 Following that, it will allow through every 5th event in that interval.
 
+If it is needed to log every entry, logger without sampling can be used,
+
+```yaml
+- type: debug
+  interval: 0s
+```
+
 
 [More details...](plugin/action/debug/README.md)
 ## decode
@@ -148,6 +159,14 @@ pipelines:
 ```
 
 [More details...](plugin/action/discard/README.md)
+## event_to_metrics
+Transforms events into metric format
+
+This plugin extracts values and labels from event fields and restructures the event into an array of metrics containing `name`, `type`, `value`, `timestamp`, `ttl`, and `labels`.
+
+**Important:** This action should be the last one in the pipeline, as it consumes events and does not pass them further.
+
+[More details...](plugin/action/event_to_metrics/README.md)
 ## flatten
 It extracts the object keys and adds them into the root with some prefix. If the provided field isn't an object, an event will be skipped.
 
@@ -290,14 +309,34 @@ See `cfg.ParseNestedFields`.
 Mask plugin matches event with regular expression and substitutions successfully matched symbols via asterix symbol.
 You could set regular expressions and submatch groups.
 
-**Example:**
+**Note**: masks are applied only to string or number values.
+
+**Example 1:**
 ```yaml
 pipelines:
   example_pipeline:
     ...
     actions:
     - type: mask
-      metric_subsystem_name: "some_name"
+      masks:
+      - re: "\b(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\b"
+        groups: [1,2,3]
+    ...
+```
+
+Mask plugin can have white and black lists for fields using `process_fields` and `ignore_fields` parameters respectively.
+Elements of `process_fields` and `ignore_fields` lists are json paths (e.g. `message` — field `message` in root,
+`field.subfield` — field `subfield` inside object value of field `field`).
+
+**Note**: `process_fields` and `ignore_fields` cannot be used simultaneously.
+
+**Example 2:**
+```yaml
+pipelines:
+  example_pipeline:
+    ...
+    actions:
+    - type: mask
       ignore_fields:
       - trace_id
       masks:
@@ -306,6 +345,50 @@ pipelines:
     ...
 ```
 
+All masks will be applied to all fields in the event except for the `trace_id` field in the root of the event.
+
+**Example 3:**
+```yaml
+pipelines:
+  example_pipeline:
+    ...
+    actions:
+    - type: mask
+      process_fields:
+      - message
+      masks:
+      - re: "\b(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\b"
+        groups: [1,2,3]
+    ...
+```
+
+All masks will be applied only to `message` field in the root of the event.
+
+Also `process_fields` and `ignore_fields` lists can be used on per mask basis. In that case, if a mask has
+non-empty `process_fields` or `ignore_fields` and there is non-empty `process_fields` or `ignore_fields`
+in plugin parameters, mask fields lists will override plugin lists.
+
+**Example 3:**
+```yaml
+pipelines:
+  example_pipeline:
+    ...
+    actions:
+    - type: mask
+      ignore_fields:
+      - trace_id
+      masks:
+      - re: "\b(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\b"
+        groups: [1,2,3]
+      - re: "(test)"
+        groups: [1]
+		process_fields:
+		- message
+    ...
+```
+
+The first mask will be applied to all fields in the event except for the `trace_id` field in the root of the event.
+The second mask will be applied only to `message` field in the root of the event.
 
 [More details...](plugin/action/mask/README.md)
 ## modify
@@ -512,4 +595,47 @@ If the value of the JSON field is not an array of objects, then the event will b
 It discards the events if pipeline throughput gets higher than a configured threshold.
 
 [More details...](plugin/action/throttle/README.md)
+## transform
+It transforms events with programs written in a small expression language.
+A single `transform` action can rename, reshape, parse and delete fields — work that
+otherwise takes a chain of single-purpose actions.
+
+**Example:**
+```yaml
+pipelines:
+  example_pipeline:
+    ...
+    actions:
+    - type: transform
+      source: |
+        # parse lines like "INFO 2025-05-25 11:11:11,222 [shard 1] compaction - done"
+        m = parse_regex(.log, r'^(?P<level>\S+)\s+(?P<time>\S+ \S+)\s+\[(?P<shard>[^\]]+)\]\s+(?P<operation>\S+)\s+-\s+(?P<message>.+)$')
+        if m != null {
+          .level = m.level
+          .time = m.time
+          .shard = m.shard
+          .operation = m.operation
+          .message = m.message
+          del .log
+        }
+    ...
+```
+
+The event `{"log":"INFO 2025-05-25 11:11:11,222 [shard 1] compaction - done"}` becomes:
+```json
+{
+  "level": "INFO",
+  "time": "2025-05-25 11:11:11,222",
+  "shard": "shard 1",
+  "operation": "compaction",
+  "message": "done"
+}
+```
+
+The program is compiled once at pipeline start; an invalid program fails fast at startup.
+A runtime error (e.g. a type error on a particular event) stops the program for that
+event only: the error is logged and the event continues down the pipeline, keeping
+the fields that were set before the error.
+
+[More details...](plugin/action/transform/README.md)
 <br>*Generated using [__insane-doc__](https://github.com/vitkovskii/insane-doc)*

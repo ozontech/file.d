@@ -3,14 +3,29 @@ package antispam
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ozontech/file.d/cfg/matchrule"
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/metric"
-	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
+)
+
+const (
+	thresholdUnlimited = -1
+	thresholdBlocked   = 0
+)
+
+type SpamResult int
+
+const (
+	// event is not spam
+	Passed SpamResult = iota
+	// event is spam
+	Dropped
+	// event is spam, but passed by sampler
+	Sampled
 )
 
 // Antispammer makes a decision on the need to parse the input log.
@@ -21,22 +36,25 @@ type Antispammer struct {
 	unbanIterations     int
 	threshold           int
 	maintenanceInterval time.Duration
-	mu                  sync.RWMutex
-	sources             map[string]source
-	exceptions          Exceptions
 
-	logger *zap.Logger
+	mu                sync.RWMutex
+	sources           map[string]source
+	sourcesThresholds map[string]int
+
+	muPS                 sync.RWMutex
+	sourcesPartialStates map[string]partialState
+
+	exceptions Exceptions
+	rules      Rules
+
+	sampler *Sampler
+	logger  *zap.Logger
 
 	// antispammer metrics
-	activeMetric    prometheus.Gauge
-	banMetric       *prometheus.GaugeVec
-	exceptionMetric *prometheus.CounterVec
-}
-
-type source struct {
-	counter   *atomic.Int32
-	timestamp *atomic.Int64
-	name      string
+	activeMetric    *metric.Gauge
+	banMetric       *metric.GaugeVec
+	exceptionMetric *metric.CounterVec
+	samplerMetric   *metric.CounterVec
 }
 
 type Options struct {
@@ -44,10 +62,20 @@ type Options struct {
 	Threshold           int
 	UnbanIterations     int
 	Exceptions          Exceptions
+	Rules               Rules
+	Sampler             *Sampler
 
 	Logger            *zap.Logger
 	MetricsController *metric.Ctl
-	MetricHolder      *metric.Holder
+}
+
+type Sampler struct {
+	Interval     time.Duration
+	First        int64
+	Thereafter   int64
+	MarkerField  string
+	MetricName   string
+	MetricLabels []string
 }
 
 func NewAntispammer(o *Options) *Antispammer {
@@ -61,9 +89,16 @@ func NewAntispammer(o *Options) *Antispammer {
 		unbanIterations:     o.UnbanIterations,
 		threshold:           o.Threshold,
 		maintenanceInterval: o.MaintenanceInterval,
-		sources:             make(map[string]source),
-		exceptions:          o.Exceptions,
-		logger:              o.Logger,
+
+		sources:              make(map[string]source),
+		sourcesThresholds:    make(map[string]int),
+		sourcesPartialStates: make(map[string]partialState),
+
+		exceptions: o.Exceptions,
+		rules:      o.Rules,
+
+		logger: o.Logger,
+
 		activeMetric: o.MetricsController.RegisterGauge("antispam_active",
 			"Gauge indicates whether the antispam is enabled",
 		),
@@ -71,86 +106,201 @@ func NewAntispammer(o *Options) *Antispammer {
 			"Source is banned",
 			"source_name",
 		),
-		exceptionMetric: o.MetricsController.RegisterCounterVec("antispam_exceptions",
+		exceptionMetric: o.MetricsController.RegisterCounterVec("antispam_exceptions_total",
 			"How many times an exception match with an event",
 			"name",
 		),
 	}
 
+	if o.Sampler != nil {
+		a.sampler = o.Sampler
+		o.Logger.Info("sampling of banned sources is enabled",
+			zap.Duration("interval", o.Sampler.Interval),
+			zap.Int64("first", o.Sampler.First),
+			zap.Int64("thereafter", o.Sampler.Thereafter),
+		)
+
+		if o.Sampler.MetricName != "" {
+			a.samplerMetric = o.MetricsController.RegisterCounterVec(
+				o.Sampler.MetricName,
+				"How many events from banned sources were let through by the sampler",
+				o.Sampler.MetricLabels...,
+			)
+		}
+	}
 	// not enabled by default
 	a.activeMetric.Set(0)
 
 	return a
 }
 
-func (a *Antispammer) IsSpam(id string, name string, isNewSource bool, event []byte, timeEvent time.Time) bool {
-	if a.threshold <= 0 {
-		return false
+type source struct {
+	name          string
+	counter       *atomic.Int32
+	timestamp     *atomic.Int64
+	sampleUntil   *atomic.Int64
+	sampleCounter *atomic.Int64
+}
+
+type partialState struct {
+	isDropped bool
+	gen       int8
+}
+
+type SourceData struct {
+	ID    string
+	Name  string
+	IsNew bool
+}
+
+type EventData struct {
+	Bytes     []byte
+	Time      time.Time
+	IsPartial bool
+}
+
+func (a *Antispammer) IsSpam(sourceData SourceData, eventData EventData, meta map[string]string) SpamResult {
+	if a.rules == nil && a.threshold == thresholdUnlimited {
+		return Passed
 	}
 
-	for i := 0; i < len(a.exceptions); i++ {
-		e := &a.exceptions[i]
-		checkData := event
-		if e.CheckSourceName {
-			checkData = []byte(name)
+	a.muPS.RLock()
+	ps, has := a.sourcesPartialStates[sourceData.ID]
+	a.muPS.RUnlock()
+
+	// for a chain of partial events, we check only the first event and save it's state.
+	// for all other events from the chain, up to the last full one that completes this chain,
+	// the state of the first one is used.
+	if has {
+		isDropped := ps.isDropped
+		if !eventData.IsPartial {
+			// last event in chain, reset state
+			a.muPS.Lock()
+			delete(a.sourcesPartialStates, sourceData.ID)
+			a.muPS.Unlock()
 		}
-		if e.Match(checkData) {
-			if e.Name != "" {
-				a.exceptionMetric.WithLabelValues(e.Name).Inc()
+		if isDropped {
+			return Dropped
+		}
+		return Passed
+	}
+
+	res := func(r SpamResult) SpamResult {
+		if eventData.IsPartial {
+			a.muPS.Lock()
+			a.sourcesPartialStates[sourceData.ID] = partialState{isDropped: r == Dropped}
+			a.muPS.Unlock()
+		}
+		return r
+	}
+
+	threshold := a.threshold
+	if a.rules == nil {
+		for i := 0; i < len(a.exceptions); i++ {
+			e := &a.exceptions[i]
+			checkData := eventData.Bytes
+			if e.CheckSourceName {
+				checkData = []byte(sourceData.Name)
 			}
-			return false
+			if e.Match(checkData) {
+				if e.Name != "" {
+					a.exceptionMetric.WithLabelValues(e.Name).Inc()
+				}
+				return res(Passed)
+			}
 		}
+	} else {
+		data := &antispamData{
+			eventBytes: eventData.Bytes,
+			sourceName: sourceData.Name,
+			meta:       meta,
+		}
+		for _, rule := range a.rules {
+			if !rule.DoIfChecker.Check(data) {
+				continue
+			}
+			switch rule.Threshold {
+			case thresholdUnlimited:
+				a.exceptionMetric.WithLabelValues(rule.Name).Inc()
+				return res(Passed)
+			case thresholdBlocked:
+				return res(Dropped)
+			}
+
+			threshold = rule.Threshold
+			break
+		}
+	}
+
+	switch threshold {
+	case thresholdUnlimited:
+		return res(Passed)
+	case thresholdBlocked:
+		return res(Dropped)
 	}
 
 	a.mu.RLock()
-	src, has := a.sources[id]
+	src, has := a.sources[sourceData.ID]
 	a.mu.RUnlock()
 
-	timeEventSeconds := timeEvent.UnixNano()
+	timeEventSeconds := eventData.Time.UnixNano()
 
 	if !has {
 		a.mu.Lock()
-		if newSrc, has := a.sources[id]; has {
+		if newSrc, has := a.sources[sourceData.ID]; has {
 			src = newSrc
 		} else {
 			src = source{
-				counter:   &atomic.Int32{},
-				name:      name,
-				timestamp: &atomic.Int64{},
+				name:          sourceData.Name,
+				counter:       &atomic.Int32{},
+				timestamp:     &atomic.Int64{},
+				sampleUntil:   &atomic.Int64{},
+				sampleCounter: &atomic.Int64{},
 			}
 			src.timestamp.Add(timeEventSeconds)
-			a.sources[id] = src
+			a.sources[sourceData.ID] = src
+			a.sourcesThresholds[sourceData.ID] = threshold
 		}
 		a.mu.Unlock()
 	}
 
-	if isNewSource {
+	if sourceData.IsNew {
 		src.counter.Swap(0)
-		return false
+		return res(Passed)
 	}
 
 	x := src.counter.Load()
 	diff := timeEventSeconds - src.timestamp.Swap(timeEventSeconds)
 	if diff < a.maintenanceInterval.Nanoseconds() {
-		x = src.counter.Inc()
+		x = src.counter.Add(1)
 	}
-	if x == int32(a.threshold) {
-		src.counter.Swap(int32(a.unbanIterations * a.threshold))
+	if x == int32(threshold) {
+		src.counter.Swap(int32(a.unbanIterations * threshold))
 		a.activeMetric.Set(1)
-		a.banMetric.WithLabelValues(name).Inc()
+		a.banMetric.WithLabelValues(sourceData.Name).Inc()
 		a.logger.Warn("source has been banned",
-			zap.Any("id", id), zap.String("name", name),
-			zap.Time("time_event", timeEvent), zap.Int64("diff_nsec", diff),
+			zap.String("id", sourceData.ID), zap.String("name", sourceData.Name),
+			zap.Time("time_event", eventData.Time), zap.Int64("diff_nsec", diff),
 			zap.Int64("maintenance_nsec", a.maintenanceInterval.Nanoseconds()),
 			zap.Int32("counter", src.counter.Load()),
 		)
 	}
 
-	return x >= int32(a.threshold)
+	if x >= int32(threshold) {
+		if a.sampler.isSampled(src) {
+			return res(Sampled)
+		}
+		return res(Dropped)
+	}
+	return res(Passed)
 }
 
 func (a *Antispammer) Maintenance() {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	psDone := make(chan struct{})
+	go a.maintenancePartialStates(psDone)
 
 	allUnbanned := true
 	for sourceID, source := range a.sources {
@@ -158,39 +308,63 @@ func (a *Antispammer) Maintenance() {
 
 		if x == 0 {
 			delete(a.sources, sourceID)
+			delete(a.sourcesThresholds, sourceID)
 			a.banMetric.DeleteLabelValues(source.name)
 			continue
 		}
 
-		isMore := x >= a.threshold
-		x -= a.threshold
+		threshold := a.sourcesThresholds[sourceID]
+		isMore := x >= threshold
+		x -= threshold
 		if x < 0 {
 			x = 0
 		}
 
-		if isMore && x < a.threshold {
+		if isMore && x < threshold {
 			a.banMetric.WithLabelValues(source.name).Dec()
 			a.logger.Info("source has been unbanned", zap.Any("id", sourceID))
+			source.sampleCounter.Store(0)
+			source.sampleUntil.Store(0)
 		}
 
-		if x >= a.threshold {
+		if x >= threshold {
 			allUnbanned = false
 		}
 
-		if x > a.unbanIterations*a.threshold {
-			x = a.unbanIterations * a.threshold
+		if x > a.unbanIterations*threshold {
+			x = a.unbanIterations * threshold
 		}
 
 		source.counter.Swap(int32(x))
 	}
+
+	<-psDone
 
 	if allUnbanned {
 		a.activeMetric.Set(0)
 	} else {
 		a.logger.Info("there are banned sources")
 	}
+}
 
-	a.mu.Unlock()
+const maxPartialStateGen = int8(2)
+
+func (a *Antispammer) maintenancePartialStates(done chan struct{}) {
+	a.muPS.Lock()
+	defer func() {
+		a.muPS.Unlock()
+		done <- struct{}{}
+	}()
+
+	for k, v := range a.sourcesPartialStates {
+		if v.gen >= maxPartialStateGen {
+			delete(a.sourcesPartialStates, k)
+			continue
+		}
+
+		v.gen++
+		a.sourcesPartialStates[k] = v
+	}
 }
 
 func (a *Antispammer) Dump() string {
@@ -208,6 +382,33 @@ func (a *Antispammer) Dump() string {
 	})
 
 	return out
+}
+
+func (a *Antispammer) SamplerMetric() *metric.CounterVec {
+	return a.samplerMetric
+}
+
+func (s *Sampler) isSampled(src source) bool {
+	if s == nil {
+		return false
+	}
+
+	now := time.Now().UnixNano()
+	if end := src.sampleUntil.Load(); now >= end {
+		if src.sampleUntil.CompareAndSwap(end, now+s.Interval.Nanoseconds()) {
+			src.sampleCounter.Store(0)
+		}
+	}
+
+	val := src.sampleCounter.Add(1)
+	if val <= s.First {
+		return true
+	}
+	if s.Thereafter == 0 {
+		return false
+	}
+
+	return (val-s.First)%s.Thereafter == 0
 }
 
 type Exception struct {

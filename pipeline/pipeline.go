@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ozontech/file.d/decoder"
@@ -18,29 +19,29 @@ import (
 	"github.com/ozontech/file.d/pipeline/metadata"
 	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
 const (
-	DefaultAntispamThreshold       = 0
-	DefaultSourceNameMetaField     = ""
-	DefaultDecoder                 = "auto"
-	DefaultIsStrict                = false
-	DefaultStreamField             = "stream"
-	DefaultCapacity                = 1024
-	DefaultAvgInputEventSize       = 4 * 1024
-	DefaultMaxInputEventSize       = 0
-	DefaultCutOffEventByLimit      = false
-	DefaultCutOffEventByLimitField = ""
-	DefaultJSONNodePoolSize        = 16
-	DefaultMaintenanceInterval     = time.Second * 5
-	DefaultEventTimeout            = time.Second * 30
-	DefaultFieldValue              = "not_set"
-	DefaultStreamName              = StreamName("not_set")
-	DefaultMetricHoldDuration      = time.Minute * 30
-	DefaultMetaCacheSize           = 1024
+	DefaultAntispamThreshold         = -1
+	DefaultSourceNameMetaField       = ""
+	DefaultDecoder                   = "auto"
+	DefaultIsStrict                  = false
+	DefaultStreamField               = "stream"
+	DefaultCapacity                  = 1024
+	DefaultAvgInputEventSize         = 4 * 1024
+	DefaultMaxInputEventSize         = 0
+	DefaultCutOffEventByLimit        = false
+	DefaultCutOffEventByLimitField   = ""
+	DefaultJSONNodePoolSize          = 16
+	DefaultMaintenanceInterval       = time.Second * 5
+	DefaultEventTimeout              = time.Second * 30
+	DefaultFieldValue                = "not_set"
+	DefaultStreamName                = StreamName("not_set")
+	DefaultMetricHoldDuration        = time.Minute * 30
+	DefaultMetaCacheSize             = 1024
+	DefaultMetricMaxLabelValueLength = 0
 
 	EventSeqIDError = uint64(0)
 
@@ -88,10 +89,9 @@ type Pipeline struct {
 	started  bool
 	settings *Settings
 
-	decoderType          decoder.Type // decoder type set in the config
-	suggestedDecoderType decoder.Type // decoder type suggested by input plugin, it is used when config decoder is set to "auto"
-	decoder              decoder.Decoder
-	initDecoderOnce      *sync.Once
+	decoderType     decoder.Type // decoder type set in the config
+	decoder         decoder.Decoder
+	initDecoderOnce *sync.Once
 
 	eventPool pool
 	streamer  *streamer
@@ -104,6 +104,7 @@ type Pipeline struct {
 	input      InputPlugin
 	inputInfo  *InputPluginInfo
 	antispamer *antispam.Antispammer
+	metricCtl  *metric.Ctl
 
 	actionInfos   []*ActionPluginStaticInfo
 	actionMetrics actionMetrics
@@ -113,10 +114,7 @@ type Pipeline struct {
 	procCount   *atomic.Int32
 	activeProcs *atomic.Int32
 
-	output     OutputPlugin
-	outputInfo *OutputPluginInfo
-
-	metricHolder *metric.Holder
+	router *Router
 
 	// some debugging stuff
 	logger          *zap.Logger
@@ -131,29 +129,28 @@ type Pipeline struct {
 	readOps      atomic.Int64
 
 	// all pipeline`s metrics
-	inUseEventsMetric          prometheus.Gauge
-	eventPoolCapacityMetric    prometheus.Gauge
-	inputEventsCountMetric     prometheus.Counter
-	inputEventSizeMetric       prometheus.Counter
-	outputEventsCountMetric    prometheus.Counter
-	outputEventSizeMetric      prometheus.Counter
-	readOpsEventsSizeMetric    prometheus.Counter
-	wrongEventCRIFormatMetric  prometheus.Counter
-	maxEventSizeExceededMetric *prometheus.CounterVec
-	eventPoolLatency           prometheus.Observer
+	inUseEventsMetric          *metric.Gauge
+	eventPoolCapacityMetric    *metric.Gauge
+	inputEventsCountMetric     *metric.Counter
+	inputEventSizeMetric       *metric.Counter
+	outputEventsCountMetric    *metric.Counter
+	outputEventSizeMetric      *metric.Counter
+	readOpsEventsSizeMetric    *metric.Counter
+	wrongEventCRIFormatMetric  *metric.Counter
+	maxEventSizeExceededMetric *metric.CounterVec
+	eventPoolLatency           *metric.Histogram
 
-	countEventPanicsRecoveredMetric prometheus.Counter
+	countEventPanicsRecoveredMetric *metric.Counter
 }
 
 type Settings struct {
 	Decoder                 string
-	DecoderParams           map[string]any
+	DecoderParams           decoder.Params
 	Capacity                int
 	MetaCacheSize           int
 	MaintenanceInterval     time.Duration
 	EventTimeout            time.Duration
-	AntispamThreshold       int
-	AntispamExceptions      antispam.Exceptions
+	Antispam                AntispamSettings
 	SourceNameMetaField     string
 	AvgEventSize            int
 	MaxEventSize            int
@@ -161,8 +158,21 @@ type Settings struct {
 	CutOffEventByLimitField string
 	StreamField             string
 	IsStrict                bool
-	MetricHoldDuration      time.Duration
 	Pool                    PoolType
+	Metric                  *MetricSettings
+}
+
+type MetricSettings struct {
+	HoldDuration        time.Duration
+	MaxLabelValueLength int
+}
+
+type AntispamSettings struct {
+	Threshold           int
+	Rules               antispam.Rules
+	Exceptions          antispam.Exceptions
+	MaintenanceInterval time.Duration
+	Sampler             *antispam.Sampler
 }
 
 type PoolType string
@@ -173,11 +183,8 @@ const (
 )
 
 // New creates new pipeline. Consider using `SetupHTTPHandlers` next.
-func New(name string, settings *Settings, registry *prometheus.Registry) *Pipeline {
-	metricCtl := metric.NewCtl("pipeline_"+name, registry)
-
-	lg := logger.Instance.Named(name).Desugar()
-	metricHolder := metric.NewHolder(settings.MetricHoldDuration)
+func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap.Logger) *Pipeline {
+	metricCtl := metric.NewCtl("pipeline_"+name, registry, settings.Metric.HoldDuration, settings.Metric.MaxLabelValueLength)
 
 	var eventPool pool
 	switch settings.Pool {
@@ -200,22 +207,24 @@ func New(name string, settings *Settings, registry *prometheus.Registry) *Pipeli
 			PipelineSettings: settings,
 			MetricCtl:        metricCtl,
 		},
+		router: NewRouter(),
 		actionMetrics: actionMetrics{
 			m:  make(map[string]*actionMetric),
 			mu: new(sync.RWMutex),
 		},
-		metricHolder: metricHolder,
-		streamer:     newStreamer(settings.EventTimeout),
-		eventPool:    eventPool,
+		streamer:  newStreamer(settings.EventTimeout),
+		eventPool: eventPool,
 		antispamer: antispam.NewAntispammer(&antispam.Options{
-			MaintenanceInterval: settings.MaintenanceInterval,
-			Threshold:           settings.AntispamThreshold,
+			Threshold:           settings.Antispam.Threshold,
+			MaintenanceInterval: settings.Antispam.MaintenanceInterval,
 			UnbanIterations:     antispamUnbanIterations,
 			Logger:              lg.Named("antispam"),
 			MetricsController:   metricCtl,
-			MetricHolder:        metricHolder,
-			Exceptions:          settings.AntispamExceptions,
+			Rules:               settings.Antispam.Rules,
+			Exceptions:          settings.Antispam.Exceptions,
+			Sampler:             settings.Antispam.Sampler,
 		}),
+		metricCtl: metricCtl,
 
 		eventLog:   make([]string, 0, 128),
 		eventLogMu: &sync.Mutex{},
@@ -226,34 +235,13 @@ func New(name string, settings *Settings, registry *prometheus.Registry) *Pipeli
 	pipeline.registerMetrics()
 	pipeline.setDefaultMetrics()
 
-	var err error
-	switch settings.Decoder {
-	case "json":
-		pipeline.decoderType = decoder.JSON
-		pipeline.decoder, err = decoder.NewJsonDecoder(pipeline.settings.DecoderParams)
-	case "raw":
-		pipeline.decoderType = decoder.RAW
-	case "cri":
-		pipeline.decoderType = decoder.CRI
-	case "postgres":
-		pipeline.decoderType = decoder.POSTGRES
-	case "nginx_error":
-		pipeline.decoderType = decoder.NGINX_ERROR
-		pipeline.decoder, err = decoder.NewNginxErrorDecoder(pipeline.settings.DecoderParams)
-	case "protobuf":
-		pipeline.decoderType = decoder.PROTOBUF
-		pipeline.decoder, err = decoder.NewProtobufDecoder(pipeline.settings.DecoderParams)
-	case "syslog_rfc3164":
-		pipeline.decoderType = decoder.SYSLOG_RFC3164
-		pipeline.decoder, err = decoder.NewSyslogRFC3164Decoder(pipeline.settings.DecoderParams)
-	case "syslog_rfc5424":
-		pipeline.decoderType = decoder.SYSLOG_RFC5424
-		pipeline.decoder, err = decoder.NewSyslogRFC5424Decoder(pipeline.settings.DecoderParams)
-	case "auto":
-		pipeline.decoderType = decoder.AUTO
-	default:
+	pipeline.decoderType = decoder.TypeFromString(settings.Decoder)
+	if pipeline.decoderType == decoder.NO {
 		pipeline.logger.Fatal("unknown decoder", zap.String("decoder", settings.Decoder))
 	}
+
+	var err error
+	pipeline.decoder, err = decoder.New(pipeline.decoderType, pipeline.settings.DecoderParams)
 	if err != nil {
 		pipeline.logger.Fatal("can't create decoder", zap.String("decoder", settings.Decoder), zap.Error(err))
 	}
@@ -262,7 +250,7 @@ func New(name string, settings *Settings, registry *prometheus.Registry) *Pipeli
 }
 
 func (p *Pipeline) IncReadOps() {
-	p.readOps.Inc()
+	p.readOps.Add(1)
 }
 
 func (p *Pipeline) IncMaxEventSizeExceeded(lvs ...string) {
@@ -277,16 +265,15 @@ func (p *Pipeline) registerMetrics() {
 	m := p.actionParams.MetricCtl
 	p.inUseEventsMetric = m.RegisterGauge("event_pool_in_use_events", "Count of pool events which is used for processing")
 	p.eventPoolCapacityMetric = m.RegisterGauge("event_pool_capacity", "Pool capacity value")
-	p.inputEventsCountMetric = m.RegisterCounter("input_events_count", "Count of events on pipeline input")
-	p.inputEventSizeMetric = m.RegisterCounter("input_events_size", "Size of events on pipeline input")
-	p.outputEventsCountMetric = m.RegisterCounter("output_events_count", "Count of events on pipeline output")
-	p.outputEventSizeMetric = m.RegisterCounter("output_events_size", "Size of events on pipeline output")
-	p.readOpsEventsSizeMetric = m.RegisterCounter("read_ops_count", "Read OPS count")
-	p.wrongEventCRIFormatMetric = m.RegisterCounter("wrong_event_cri_format", "Wrong event CRI format counter")
-	p.maxEventSizeExceededMetric = m.RegisterCounterVec("max_event_size_exceeded", "Max event size exceeded counter", "source_name")
-	p.countEventPanicsRecoveredMetric = m.RegisterCounter("count_event_panics_recovered", "Count of processor.countEvent panics recovered")
-	p.eventPoolLatency = m.RegisterHistogram("event_pool_latency_seconds",
-		"How long we are wait an event from the pool", metric.SecondsBucketsDetailedNano)
+	p.inputEventsCountMetric = m.RegisterCounter("input_plugin_events_count_total", "Count of events on pipeline input")
+	p.inputEventSizeMetric = m.RegisterCounter("input_plugin_events_size_total", "Size of events on pipeline input")
+	p.outputEventsCountMetric = m.RegisterCounter("output_plugin_events_count_total", "Count of events on pipeline output")
+	p.outputEventSizeMetric = m.RegisterCounter("output_plugin_events_size_total", "Size of events on pipeline output")
+	p.readOpsEventsSizeMetric = m.RegisterCounter("read_ops_count_total", "Read OPS count")
+	p.wrongEventCRIFormatMetric = m.RegisterCounter("wrong_event_cri_format_total", "Wrong event CRI format counter")
+	p.maxEventSizeExceededMetric = m.RegisterCounterVec("max_event_size_exceeded_total", "Max event size exceeded counter", "source_name")
+	p.countEventPanicsRecoveredMetric = m.RegisterCounter("count_event_panics_recovered_total", "Count of processor.countEvent panics recovered")
+	p.eventPoolLatency = m.RegisterHistogram("event_pool_latency_seconds", "How long we are wait an event from the pool", metric.SecondsBucketsDetailedNano)
 }
 
 func (p *Pipeline) setDefaultMetrics() {
@@ -302,7 +289,7 @@ func (p *Pipeline) SetupHTTPHandlers(mux *http.ServeMux) {
 	if p.input == nil {
 		p.logger.Panic("input isn't set")
 	}
-	if p.output == nil {
+	if p.router.output == nil {
 		p.logger.Panic("output isn't set")
 	}
 
@@ -322,7 +309,7 @@ func (p *Pipeline) SetupHTTPHandlers(mux *http.ServeMux) {
 		}
 	}
 
-	for hName, handler := range p.outputInfo.PluginStaticInfo.Endpoints {
+	for hName, handler := range p.router.outputInfo.PluginStaticInfo.Endpoints {
 		mux.HandleFunc(fmt.Sprintf("%s/%d/%s", prefix, len(p.actionInfos)+1, hName), handler)
 	}
 }
@@ -331,7 +318,7 @@ func (p *Pipeline) Start() {
 	if p.input == nil {
 		p.logger.Panic("input isn't set")
 	}
-	if p.output == nil {
+	if p.router.output == nil {
 		p.logger.Panic("output isn't set")
 	}
 
@@ -340,11 +327,11 @@ func (p *Pipeline) Start() {
 	outputParams := &OutputPluginParams{
 		PluginDefaultParams: p.actionParams,
 		Controller:          p,
-		Logger:              p.logger.Sugar().Named("output").Named(p.outputInfo.Type),
+		Logger:              p.logger.Sugar().Named("output").Named(p.router.outputInfo.Type),
 	}
-	p.logger.Info("starting output plugin", zap.String("name", p.outputInfo.Type))
+	p.logger.Info("starting output plugin", zap.String("name", p.router.outputInfo.Type))
 
-	p.output.Start(p.outputInfo.Config, outputParams)
+	p.router.Start(outputParams)
 
 	p.logger.Info("stating processors", zap.Int("count", len(p.Procs)))
 	for _, processor := range p.Procs {
@@ -363,6 +350,7 @@ func (p *Pipeline) Start() {
 	p.streamer.start()
 
 	go p.maintenance()
+	go p.antispammerMaintenance()
 	if !p.useSpread {
 		go p.growProcs()
 	}
@@ -383,7 +371,7 @@ func (p *Pipeline) Stop() {
 	p.input.Stop()
 
 	p.logger.Info("stopping output")
-	p.output.Stop()
+	p.router.Stop()
 
 	p.shouldStop.Store(true)
 
@@ -400,19 +388,23 @@ func (p *Pipeline) GetInput() InputPlugin {
 }
 
 func (p *Pipeline) SetOutput(info *OutputPluginInfo) {
-	p.outputInfo = info
-	p.output = info.Plugin.(OutputPlugin)
+	p.router.SetOutput(info)
+}
+
+func (p *Pipeline) SetDeadQueueOutput(info *OutputPluginInfo) {
+	p.router.SetDeadQueueOutput(info)
 }
 
 func (p *Pipeline) GetOutput() OutputPlugin {
-	return p.output
+	return p.router.output
 }
 
 // In decodes message and passes it to event stream.
 func (p *Pipeline) In(sourceID SourceID, sourceName string, offsets Offsets, bytes []byte, isNewSource bool, meta metadata.MetaData) (seqID uint64) {
 	var (
-		ok     bool
-		cutoff bool
+		ok              bool
+		cutoff          bool
+		antispamSampled bool
 	)
 	// don't process mud.
 	bytes, cutoff, ok = p.checkInputBytes(bytes, sourceName, meta)
@@ -421,28 +413,23 @@ func (p *Pipeline) In(sourceID SourceID, sourceName string, offsets Offsets, byt
 	}
 	length := len(bytes)
 
+	p.initDecoderOnce.Do(func() {
+		// If decoder is still set to AUTO after input plugin start, it means
+		// no plugin called SuggestDecoder to override it.
+		// In this case, the JSON decoder is used by default.
+		if p.decoderType == decoder.AUTO {
+			p.decoderType = decoder.JSON
+			p.decoder, _ = decoder.New(decoder.JSON, nil)
+		}
+	})
+
 	var (
 		dec decoder.Type
 		row decoder.CRIRow
 		err error
 	)
-	if p.decoderType == decoder.AUTO {
-		dec = p.suggestedDecoderType
-		if dec == decoder.NO {
-			dec = decoder.JSON
-		}
 
-		// When config decoder is set to "auto", then we didn't create a decoder during pipeline initialization.
-		// It's necessary to initialize the decoder once.
-		if dec == decoder.JSON {
-			p.initDecoderOnce.Do(func() {
-				p.decoder, _ = decoder.NewJsonDecoder(p.settings.DecoderParams)
-			})
-		}
-	} else {
-		dec = p.decoderType
-	}
-
+	dec = p.decoderType
 	if dec == decoder.CRI {
 		row, err = decoder.DecodeCRI(bytes)
 		if err != nil {
@@ -452,15 +439,7 @@ func (p *Pipeline) In(sourceID SourceID, sourceName string, offsets Offsets, byt
 		}
 	}
 
-	// Skip IsSpam for partial logs is necessary to avoid the case
-	// when some parts of a large event have got into the ban,
-	// thereby cutting off a piece of the event.
-	// This is only possible if the event was written in CRI format and has Partial status.
-	// For other encoding formats this is not relevant as they always come in full.
-	// The event is Partial if it is larger than the driver configuration.
-	// For example, for containerd this setting is called max_container_log_line_size
-	// https://github.com/containerd/containerd/blob/f7f2be732159a411eae46b78bfdb479b133a823b/pkg/cri/config/config.go#L263-L266
-	if !row.IsPartial && p.settings.AntispamThreshold > 0 {
+	if p.settings.Antispam.Threshold >= 0 {
 		streamOffset := offsets.ByStream(string(row.Stream))
 		currentOffset := offsets.current
 
@@ -492,13 +471,25 @@ func (p *Pipeline) In(sourceID SourceID, sourceName string, offsets Offsets, byt
 				p.Error(fmt.Sprintf("cannot parse raw time %s: %v", row.Time, err))
 			}
 		}
-		isSpam := p.antispamer.IsSpam(checkSourceID, checkSourceName, isNewSource, bytes, eventTime)
-		if isSpam {
+
+		checkBytes := bytes
+		if len(row.Log) > 0 {
+			checkBytes = row.Log
+		}
+		spamResult := p.antispamer.IsSpam(
+			antispam.SourceData{ID: checkSourceID, Name: checkSourceName, IsNew: isNewSource},
+			antispam.EventData{Bytes: checkBytes, Time: eventTime, IsPartial: row.IsPartial},
+			meta,
+		)
+		switch spamResult {
+		case antispam.Dropped:
 			return EventSeqIDError
+		case antispam.Sampled:
+			antispamSampled = true
 		}
 	}
 
-	p.inputEvents.Inc()
+	p.inputEvents.Add(1)
 	p.inputSize.Add(int64(length))
 
 	now := time.Now()
@@ -511,10 +502,14 @@ func (p *Pipeline) In(sourceID SourceID, sourceName string, offsets Offsets, byt
 	}
 	switch dec {
 	case decoder.JSON, decoder.NGINX_ERROR, decoder.PROTOBUF,
-		decoder.SYSLOG_RFC3164, decoder.SYSLOG_RFC5424:
+		decoder.SYSLOG_RFC3164, decoder.SYSLOG_RFC5424, decoder.CSV:
 		err = p.decoder.DecodeToJson(event.Root, bytes)
 	case decoder.RAW:
-		event.Root.AddFieldNoAlloc(event.Root, "message").MutateToBytesCopy(event.Root, bytes[:len(bytes)-1])
+		if bytes[len(bytes)-1] == '\n' {
+			event.Root.AddFieldNoAlloc(event.Root, "message").MutateToBytesCopy(event.Root, bytes[:len(bytes)-1])
+		} else {
+			event.Root.AddFieldNoAlloc(event.Root, "message").MutateToBytesCopy(event.Root, bytes)
+		}
 	case decoder.CRI:
 		event.Root.AddFieldNoAlloc(event.Root, "log").MutateToBytesCopy(event.Root, row.Log)
 		event.Root.AddFieldNoAlloc(event.Root, "time").MutateToBytesCopy(event.Root, row.Time)
@@ -561,6 +556,25 @@ func (p *Pipeline) In(sourceID SourceID, sourceName string, offsets Offsets, byt
 	}
 	if cutoff && p.settings.CutOffEventByLimitField != "" {
 		event.Root.AddFieldNoAlloc(event.Root, p.settings.CutOffEventByLimitField).MutateToBool(true)
+	}
+	if antispamSampled {
+		// cfg is always non-nil here: antispamSampled is set only when the sampler is configured.
+		cfg := p.settings.Antispam.Sampler
+		if cfg.MarkerField != "" {
+			event.Root.AddFieldNoAlloc(event.Root, cfg.MarkerField).MutateToBool(true)
+		}
+
+		if sm := p.antispamer.SamplerMetric(); sm != nil {
+			values := make([]string, 0, len(cfg.MetricLabels))
+			for _, path := range cfg.MetricLabels {
+				v := "not_set"
+				if node := event.Root.Dig(path); node != nil {
+					v = node.AsString()
+				}
+				values = append(values, v)
+			}
+			sm.WithLabelValues(values...).Inc()
+		}
 	}
 
 	event.Offset = offsets.current
@@ -625,6 +639,7 @@ func (p *Pipeline) streamEvent(event *Event) uint64 {
 }
 
 func (p *Pipeline) Commit(event *Event) {
+	p.router.Ack(event)
 	p.finalize(event, true, true)
 }
 
@@ -643,7 +658,7 @@ func (p *Pipeline) finalize(event *Event, notifyInput bool, backEvent bool) {
 
 	if notifyInput {
 		p.input.Commit(event)
-		p.outputEvents.Inc()
+		p.outputEvents.Add(1)
 		p.outputSize.Add(int64(event.Size))
 	}
 
@@ -669,8 +684,8 @@ func (p *Pipeline) finalize(event *Event, notifyInput bool, backEvent bool) {
 }
 
 type actionMetric struct {
-	count metric.HeldCounterVec
-	size  metric.HeldCounterVec
+	count *metric.CounterVec
+	size  *metric.CounterVec
 	// totalCounter is a map of eventStatus to counter for `/info` endpoint.
 	totalCounter map[string]*atomic.Uint64
 }
@@ -703,36 +718,34 @@ func (am *actionMetrics) get(name string) *actionMetric {
 func (p *Pipeline) AddAction(info *ActionPluginStaticInfo) {
 	p.actionInfos = append(p.actionInfos, info)
 
-	mCtl := p.actionParams.MetricCtl
-
 	labels := make([]string, 0, len(info.MetricLabels)+1)
 	if !info.MetricSkipStatus {
 		labels = append(labels, "status")
 	}
 	labels = append(labels, info.MetricLabels...)
 
-	count := mCtl.RegisterCounterVec(
+	count := p.metricCtl.RegisterCounterVec(
 		info.MetricName+"_events_count_total",
 		fmt.Sprintf("how many events processed by pipeline %q and #%d action", p.Name, len(p.actionInfos)-1),
 		labels...,
 	)
-	heldCount := p.metricHolder.AddCounterVec(count)
+	p.metricCtl.AddToHolder(count)
 
-	size := mCtl.RegisterCounterVec(
+	size := p.metricCtl.RegisterCounterVec(
 		info.MetricName+"_events_size_total",
 		fmt.Sprintf("total size of events processed by pipeline %q and #%d action", p.Name, len(p.actionInfos)-1),
 		labels...,
 	)
-	heldSize := p.metricHolder.AddCounterVec(size)
+	p.metricCtl.AddToHolder(size)
 
 	totalCounter := make(map[string]*atomic.Uint64)
 	for _, st := range allEventStatuses() {
-		totalCounter[string(st)] = atomic.NewUint64(0)
+		totalCounter[string(st)] = &atomic.Uint64{}
 	}
 
 	p.actionMetrics.set(info.MetricName, &actionMetric{
-		count:        heldCount,
-		size:         heldSize,
+		count:        count,
+		size:         size,
 		totalCounter: totalCounter,
 	})
 }
@@ -745,8 +758,9 @@ func (p *Pipeline) initProcs() {
 	}
 	p.logger.Info("starting pipeline", zap.Int("procs", procCount))
 
-	p.procCount = atomic.NewInt32(int32(procCount))
-	p.activeProcs = atomic.NewInt32(0)
+	p.procCount = &atomic.Int32{}
+	p.procCount.Store(int32(procCount))
+	p.activeProcs = &atomic.Int32{}
 
 	p.Procs = make([]*processor, 0, procCount)
 	for i := 0; i < procCount; i++ {
@@ -759,7 +773,7 @@ func (p *Pipeline) newProc(id int) *processor {
 		id,
 		&p.actionMetrics,
 		p.activeProcs,
-		p.output,
+		p.router,
 		p.streamer,
 		p.finalize,
 		p.IncMaxEventSizeExceeded,
@@ -893,12 +907,22 @@ func (p *Pipeline) maintenance() {
 			return
 		}
 
-		p.antispamer.Maintenance()
-		p.metricHolder.Maintenance()
+		p.metricCtl.Maintenance()
 
 		myDeltas := p.incMetrics(inputEvents, inputSize, outputEvents, outputSize, readOps)
 		p.setMetrics(p.eventPool.inUse())
 		p.logChanges(myDeltas)
+	}
+}
+
+func (p *Pipeline) antispammerMaintenance() {
+	for {
+		time.Sleep(p.settings.Antispam.MaintenanceInterval)
+		if p.shouldStop.Load() {
+			return
+		}
+
+		p.antispamer.Maintenance()
 	}
 }
 
@@ -913,8 +937,20 @@ func (p *Pipeline) DisableStreams() {
 	p.disableStreams = true
 }
 
+// SuggestDecoder applies a decoder hint from input plugins (k8s only for now)
+// when pipeline decoder is set to "auto".
+// The first non-No suggestion wins and permanently replaces pipeline decoder.
 func (p *Pipeline) SuggestDecoder(t decoder.Type) {
-	p.suggestedDecoderType = t
+	if p.decoderType != decoder.AUTO || t == decoder.NO {
+		return
+	}
+
+	p.decoderType = t
+	var err error
+	p.decoder, err = decoder.New(t, p.settings.DecoderParams)
+	if err != nil {
+		p.logger.Fatal("can't create decoder", zap.Error(err))
+	}
 }
 
 func (p *Pipeline) DisableParallelism() {
@@ -984,7 +1020,7 @@ func (p *Pipeline) serveActionInfo(info *ActionPluginStaticInfo) func(http.Respo
 		} {
 			c := am.totalCounter[string(status)]
 			if c == nil {
-				c = atomic.NewUint64(0)
+				c = &atomic.Uint64{}
 			}
 			events = append(events, Event{
 				Status: string(status),

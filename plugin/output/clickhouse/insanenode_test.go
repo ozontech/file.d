@@ -20,7 +20,8 @@ func TestZeroValueNode(t *testing.T) {
 	enum16 := new(proto.ColEnum)
 	r.NoError(enum16.Infer("Enum16('error'=1, 'info'=2, ''=3)"))
 
-	columns := []InsaneColInput{
+	columns := make([]InsaneColInput, 0, 38)
+	columns = append(columns, []InsaneColInput{
 		NewColDateTime(&proto.ColDateTime{Location: utcLoc}),
 		NewColDateTime64(
 			(&proto.ColDateTime64{Location: utcLoc}).WithPrecision(proto.PrecisionSecond),
@@ -29,7 +30,8 @@ func TestZeroValueNode(t *testing.T) {
 		NewColEnum8(enum8),
 		NewColEnum16(enum16),
 		NewColStringArray(),
-	}
+		NewColMapStringString(),
+	}...)
 
 	for _, nullable := range []bool{true, false} {
 		columns = append(columns, []InsaneColInput{
@@ -85,6 +87,32 @@ func TestNodeAsTime(t *testing.T) {
 	test(`"2004-09-16T23:59:58.75Z"`, 10, mustParseTime("2004-09-16T23:59:58.75Z"))
 	test(`1740643609`, proto.PrecisionSecond, mustParseTime("2025-02-27T08:06:49.00Z"))
 	test(`"1740643609"`, proto.PrecisionSecond, mustParseTime("2025-02-27T08:06:49.00Z"))
+}
+
+func TestNodeAsKVArray(t *testing.T) {
+	r := require.New(t)
+
+	root, err := insaneJSON.DecodeString(`{"b":"1","c":"2","b":"3","a":"4"}`)
+	defer insaneJSON.Release(root)
+	r.NoError(err)
+
+	// expected sorted keys
+	want := []proto.KV[string, string]{
+		{Key: "a", Value: "4"},
+		{Key: "b", Value: "1"},
+		{Key: "b", Value: "3"},
+		{Key: "c", Value: "2"},
+	}
+
+	n := NonStrictNode{root.Node}
+	got1, err := n.AsKVArray()
+	r.NoError(err)
+	r.Equal(want, got1)
+
+	sn := StrictNode{root.MutateToStrict()}
+	got2, err := sn.AsKVArray()
+	r.NoError(err)
+	r.Equal(want, got2)
 }
 
 func mustParseTime(s string) time.Time {

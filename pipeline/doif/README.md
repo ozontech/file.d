@@ -52,7 +52,6 @@ pipelines:
           case_sensitive: true
 ```
 
-
 ## Field operations
 **`Equal`** checks whether the field value is equal to one of the elements in the values list.
 
@@ -98,6 +97,30 @@ result:
 {"pod":"test-not-my-pod","service":"test-service-2"} # discarded
 {"pod":"my-test-pod","service":"test-service"}       # discarded
 {"pod":"test-pod","service":"test-service-1"}        # not discarded
+```
+
+<br>
+
+**`ContainsAny`** checks whether the field value contains any of the value characters.
+
+Example:
+```yaml
+pipelines:
+  test:
+    actions:
+      - type: discard
+        do_if:
+          op: contains_any
+          field: service
+          values: ['!$#']
+```
+
+result:
+```
+{"pod":"test-pod","service":"test-service!"}     # discarded
+{"pod":"test-pod","service":"#my_service#"}      # discarded
+{"pod":"test-pod","service":"$$$"}               # discarded
+{"pod":"test-pod","service":"test-service-1"}    # not discarded
 ```
 
 <br>
@@ -298,7 +321,7 @@ DoIf length comparison op node is considered to always be a leaf in the DoIf tre
 It contains operation that compares field length in bytes or array length (for array fields) with certain value.
 
 Params:
-  - `op` - must be `byte_len_cmp` or `array_len_cmp`. Required.
+  - `op` - must be `byte_len_cmp`, `array_len_cmp` or `int_val_cmp`. Required.
   - `field` - name of the field to apply operation. Required.
   - `cmp_op` - comparison operation name (see below). Required.
   - `value` - integer value to compare length with. Required non-negative.

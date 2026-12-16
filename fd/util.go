@@ -3,7 +3,6 @@ package fd
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
@@ -17,8 +16,6 @@ import (
 
 func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 	capacity := pipeline.DefaultCapacity
-	antispamThreshold := pipeline.DefaultAntispamThreshold
-	var antispamExceptions antispam.Exceptions
 	sourceNameMetaField := pipeline.DefaultSourceNameMetaField
 	avgInputEventSize := pipeline.DefaultAvgInputEventSize
 	maxInputEventSize := pipeline.DefaultMaxInputEventSize
@@ -30,9 +27,17 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 	decoderParams := make(map[string]any)
 	isStrict := pipeline.DefaultIsStrict
 	eventTimeout := pipeline.DefaultEventTimeout
-	metricHoldDuration := pipeline.DefaultMetricHoldDuration
 	metaCacheSize := pipeline.DefaultMetaCacheSize
 	pool := ""
+
+	antispamThreshold := pipeline.DefaultAntispamThreshold
+	antispamMaintenanceInterval := pipeline.DefaultMaintenanceInterval
+	var antispamExceptions antispam.Exceptions
+	var antispamRules antispam.Rules
+	var antispamSampler *antispam.Sampler
+
+	metricHoldDuration := pipeline.DefaultMetricHoldDuration
+	metricMaxLabelValueLength := pipeline.DefaultMetricMaxLabelValueLength
 
 	if settings != nil {
 		val := settings.Get("capacity").MustInt()
@@ -88,13 +93,6 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 			eventTimeout = i
 		}
 
-		antispamThreshold = settings.Get("antispam_threshold").MustInt()
-		antispamThreshold *= int(maintenanceInterval / time.Second)
-		if antispamThreshold < 0 {
-			logger.Warn("negative antispam_threshold value, antispam disabled")
-			antispamThreshold = 0
-		}
-
 		var err error
 		antispamExceptions, err = extractAntispamExceptions(settings)
 		if err != nil {
@@ -102,10 +100,50 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 		}
 		antispamExceptions.Prepare()
 
+		antispamSettings := settings.Get("antispam")
+		str = antispamSettings.Get("maintenance_interval").MustString()
+		if str != "" {
+			i, err := time.ParseDuration(str)
+			if err != nil {
+				logger.Fatalf("can't parse antispam maintenance interval: %s", err.Error())
+			}
+			antispamMaintenanceInterval = i
+		}
+
+		antispamThreshold = antispamSettings.Get("threshold").MustInt(pipeline.DefaultAntispamThreshold)
+		if mp, _ := antispamSettings.Map(); mp == nil {
+			antispamThreshold = settings.Get("antispam_threshold").MustInt(pipeline.DefaultAntispamThreshold)
+		}
+		if antispamThreshold < pipeline.DefaultAntispamThreshold {
+			logger.Warn("invalid antispam_threshold value, antispam disabled")
+			antispamThreshold = pipeline.DefaultAntispamThreshold
+		}
+		if antispamThreshold != pipeline.DefaultAntispamThreshold {
+			antispamThreshold *= int(antispamMaintenanceInterval / time.Second)
+		}
+
+		antispamRules, err = extractAntispamRules(antispamSettings, antispamMaintenanceInterval)
+		if err != nil {
+			logger.Fatalf("extract antispam rules: %s", err)
+		}
+
+		antispamSampler, err = extractAntispamSampler(antispamSettings)
+		if err != nil {
+			logger.Fatalf("extract antispam sampler: %s", err)
+		}
+
 		sourceNameMetaField = settings.Get("source_name_meta_field").MustString()
 		isStrict = settings.Get("is_strict").MustBool()
 
-		str = settings.Get("metric_hold_duration").MustString()
+		if str := settings.Get("pool").MustString(); str != "" {
+			pool = str
+		}
+
+		metrics := settings.Get("metrics")
+		str = metrics.Get("hold_duration").MustString()
+		if str == "" {
+			str = settings.Get("metric_hold_duration").MustString()
+		}
 		if str != "" {
 			i, err := time.ParseDuration(str)
 			if err != nil {
@@ -114,8 +152,10 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 			metricHoldDuration = i
 		}
 
-		if str := settings.Get("pool").MustString(); str != "" {
-			pool = str
+		metricMaxLabelValueLength = metrics.Get("max_label_value_length").MustInt()
+		if metricMaxLabelValueLength < 0 {
+			logger.Warn("negative max_label_value_length value, metric label truncation is disabled")
+			metricMaxLabelValueLength = 0
 		}
 	}
 
@@ -128,15 +168,23 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 		MaxEventSize:            maxInputEventSize,
 		CutOffEventByLimit:      cutOffEventByLimit,
 		CutOffEventByLimitField: cutOffEventByLimitField,
-		AntispamThreshold:       antispamThreshold,
-		AntispamExceptions:      antispamExceptions,
-		SourceNameMetaField:     sourceNameMetaField,
-		MaintenanceInterval:     maintenanceInterval,
-		EventTimeout:            eventTimeout,
-		StreamField:             streamField,
-		IsStrict:                isStrict,
-		MetricHoldDuration:      metricHoldDuration,
-		Pool:                    pipeline.PoolType(pool),
+		Antispam: pipeline.AntispamSettings{
+			Threshold:           antispamThreshold,
+			Rules:               antispamRules,
+			Exceptions:          antispamExceptions,
+			MaintenanceInterval: antispamMaintenanceInterval,
+			Sampler:             antispamSampler,
+		},
+		SourceNameMetaField: sourceNameMetaField,
+		MaintenanceInterval: maintenanceInterval,
+		EventTimeout:        eventTimeout,
+		StreamField:         streamField,
+		IsStrict:            isStrict,
+		Pool:                pipeline.PoolType(pool),
+		Metric: &pipeline.MetricSettings{
+			HoldDuration:        metricHoldDuration,
+			MaxLabelValueLength: metricMaxLabelValueLength,
+		},
 	}
 }
 
@@ -155,6 +203,91 @@ func extractAntispamExceptions(settings *simplejson.Json) (antispam.Exceptions, 
 	}
 
 	return exceptions, nil
+}
+
+func extractAntispamRules(settings *simplejson.Json, antispamMaintenanceInterval time.Duration) (antispam.Rules, error) {
+	rulesJSON := settings.Get("rules")
+	rulesRaw := rulesJSON.MustArray()
+	if len(rulesRaw) == 0 {
+		return nil, nil
+	}
+
+	rules := make(antispam.Rules, 0, len(rulesRaw))
+	for i := range rulesRaw {
+		ruleJSON := rulesJSON.GetIndex(i)
+
+		name := ruleJSON.Get("name").MustString()
+		if name == "" {
+			return nil, fmt.Errorf("name must be set")
+		}
+
+		threshold := ruleJSON.Get("threshold").MustInt()
+		if threshold < pipeline.DefaultAntispamThreshold {
+			logger.Warnf("invalid threshold value, antispam disabled for rule #%d", i)
+			threshold = pipeline.DefaultAntispamThreshold
+		}
+		if threshold != pipeline.DefaultAntispamThreshold {
+			threshold *= int(antispamMaintenanceInterval / time.Second)
+		}
+
+		doIfChecker, err := extractDoIfChecker(ruleJSON.Get("do_if"))
+		if err != nil {
+			return nil, err
+		}
+
+		if doIfChecker == nil {
+			return nil, fmt.Errorf("missing do_if section, rule #%d", i)
+		}
+
+		rules = append(rules, antispam.Rule{
+			Name:        name,
+			Threshold:   threshold,
+			DoIfChecker: doIfChecker,
+		})
+	}
+
+	return rules, nil
+}
+
+func extractAntispamSampler(settings *simplejson.Json) (*antispam.Sampler, error) {
+	sampleJSON, ok := settings.CheckGet("sampler")
+	if !ok {
+		return nil, nil
+	}
+
+	intervalStr := sampleJSON.Get("interval").MustString()
+	if intervalStr == "" {
+		return nil, fmt.Errorf("interval is required")
+	}
+	interval, err := time.ParseDuration(intervalStr)
+	if err != nil {
+		return nil, fmt.Errorf("parse interval: %w", err)
+	}
+	if interval <= 0 {
+		return nil, fmt.Errorf("interval must be > 0, got %s", interval)
+	}
+
+	first := sampleJSON.Get("first").MustInt64()
+	if first < 0 {
+		return nil, fmt.Errorf("first must be >= 0, got %d", first)
+	}
+
+	thereafter := sampleJSON.Get("thereafter").MustInt64()
+	if thereafter < 0 {
+		return nil, fmt.Errorf("thereafter must be >= 0, got %d", thereafter)
+	}
+	if first == 0 && thereafter == 0 {
+		return nil, fmt.Errorf("at least one of first/thereafter must be > 0")
+	}
+
+	return &antispam.Sampler{
+		Interval:     interval,
+		First:        first,
+		Thereafter:   thereafter,
+		MarkerField:  sampleJSON.Get("marker_field").MustString(),
+		MetricName:   sampleJSON.Get("metric_name").MustString(),
+		MetricLabels: sampleJSON.Get("metric_labels").MustStringArray(),
+	}, nil
 }
 
 func extractMatchMode(actionJSON *simplejson.Json) pipeline.MatchMode {
@@ -220,274 +353,13 @@ func extractMetrics(actionJSON *simplejson.Json) (string, []string, bool) {
 	return metricName, metricLabels, skipStatus
 }
 
-var (
-	doIfLogicalOpNodes = map[string]struct{}{
-		"and": {},
-		"not": {},
-		"or":  {},
-	}
-	doIfFieldOpNodes = map[string]struct{}{
-		"equal":    {},
-		"contains": {},
-		"prefix":   {},
-		"suffix":   {},
-		"regex":    {},
-	}
-	doIfLengthCmpOpNodes = map[string]struct{}{
-		"byte_len_cmp":  {},
-		"array_len_cmp": {},
-	}
-	doIfTimestampCmpOpNodes = map[string]struct{}{
-		"ts_cmp": {},
-	}
-	doIfCheckTypeOpNode = "check_type"
-)
-
-func extractFieldOpVals(jsonNode *simplejson.Json) [][]byte {
-	values, has := jsonNode.CheckGet("values")
-	if !has {
-		return nil
-	}
-	vals := make([][]byte, 0)
-	iFaceVal := values.Interface()
-	if iFaceVal == nil {
-		vals = append(vals, nil)
-		return vals
-	}
-	if strVal, ok := iFaceVal.(string); ok {
-		vals = append(vals, []byte(strVal))
-		return vals
-	}
-	for i := range values.MustArray() {
-		curValue := values.GetIndex(i).Interface()
-		if curValue == nil {
-			vals = append(vals, nil)
-		} else {
-			vals = append(vals, []byte(curValue.(string)))
-		}
-	}
-	return vals
-}
-
-func extractFieldOpNode(opName string, jsonNode *simplejson.Json) (doif.Node, error) {
-	var result doif.Node
-	var err error
-	fieldPath := jsonNode.Get("field").MustString()
-	caseSensitiveNode, has := jsonNode.CheckGet("case_sensitive")
-	caseSensitive := true
-	if has {
-		caseSensitive = caseSensitiveNode.MustBool()
-	}
-	vals := extractFieldOpVals(jsonNode)
-	result, err = doif.NewFieldOpNode(opName, fieldPath, caseSensitive, vals)
-	if err != nil {
-		return nil, fmt.Errorf("failed to init field op: %w", err)
-	}
-
-	return result, nil
-}
-
-func noRequiredFieldError(field string) error {
-	return fmt.Errorf("no required field: %s", field)
-}
-
-func requiredString(jsonNode *simplejson.Json, fieldName string) (string, error) {
-	node, has := jsonNode.CheckGet(fieldName)
-	if !has {
-		return "", noRequiredFieldError(fieldName)
-	}
-
-	result, err := node.String()
-	if err != nil {
-		return "", err
-	}
-
-	return result, nil
-}
-
-func requiredInt(jsonNode *simplejson.Json, fieldName string) (int, error) {
-	node, has := jsonNode.CheckGet(fieldName)
-	if !has {
-		return 0, noRequiredFieldError(fieldName)
-	}
-
-	result, err := node.Int()
-	if err != nil {
-		return 0, err
-	}
-
-	return result, nil
-}
-
-const (
-	fieldNameField    = "field"
-	fieldNameCmpOp    = "cmp_op"
-	fieldNameCmpValue = "value"
-)
-
-func extractLengthCmpOpNode(opName string, jsonNode *simplejson.Json) (doif.Node, error) {
-	fieldPath, err := requiredString(jsonNode, fieldNameField)
-	if err != nil {
-		return nil, err
-	}
-
-	cmpOp, err := requiredString(jsonNode, fieldNameCmpOp)
-	if err != nil {
-		return nil, err
-	}
-
-	cmpValue, err := requiredInt(jsonNode, fieldNameCmpValue)
-	if err != nil {
-		return nil, err
-	}
-
-	return doif.NewLenCmpOpNode(opName, fieldPath, cmpOp, cmpValue)
-}
-
-const (
-	fieldNameFormat         = "format"
-	fieldNameUpdateInterval = "update_interval"
-	fieldNameCmpValueShift  = "value_shift"
-)
-
-const (
-	tsCmpModeNowTag   = "now"
-	tsCmpModeConstTag = "const"
-
-	tsCmpValueNowTag   = "now"
-	tsCmpValueStartTag = "file_d_start"
-)
-
-const (
-	defaultTsCmpValUpdateInterval = 10 * time.Second
-	defaultTsFormat               = "rfc3339nano"
-)
-
-func extractTsCmpOpNode(_ string, jsonNode *simplejson.Json) (doif.Node, error) {
-	fieldPath, err := requiredString(jsonNode, fieldNameField)
-	if err != nil {
-		return nil, err
-	}
-
-	cmpOp, err := requiredString(jsonNode, fieldNameCmpOp)
-	if err != nil {
-		return nil, err
-	}
-
-	rawCmpValue, err := requiredString(jsonNode, fieldNameCmpValue)
-	if err != nil {
-		return nil, err
-	}
-
-	var cmpMode string
-	var cmpValue time.Time
-
-	switch rawCmpValue {
-	case tsCmpValueNowTag:
-		cmpMode = tsCmpModeNowTag
-	case tsCmpValueStartTag:
-		cmpMode = tsCmpModeConstTag
-		cmpValue = time.Now()
-	default:
-		cmpMode = tsCmpModeConstTag
-		cmpValue, err = time.Parse(time.RFC3339Nano, rawCmpValue)
-		if err != nil {
-			return nil, fmt.Errorf("parse ts cmp value: %w", err)
-		}
-	}
-
-	format := defaultTsFormat
-	str := jsonNode.Get(fieldNameFormat).MustString()
-	if str != "" {
-		format = str
-	}
-
-	cmpValueShift := time.Duration(0)
-	str = jsonNode.Get(fieldNameCmpValueShift).MustString()
-	if str != "" {
-		cmpValueShift, err = time.ParseDuration(str)
-		if err != nil {
-			return nil, fmt.Errorf("parse cmp value shift: %w", err)
-		}
-	}
-
-	updateInterval := defaultTsCmpValUpdateInterval
-	str = jsonNode.Get(fieldNameUpdateInterval).MustString()
-	if str != "" {
-		updateInterval, err = time.ParseDuration(str)
-		if err != nil {
-			return nil, fmt.Errorf("parse update interval: %w", err)
-		}
-	}
-
-	return doif.NewTsCmpOpNode(fieldPath, format, cmpOp, cmpMode, cmpValue, cmpValueShift, updateInterval)
-}
-
-func extractCheckTypeOpNode(_ string, jsonNode *simplejson.Json) (doif.Node, error) {
-	fieldPath, err := requiredString(jsonNode, "field")
-	if err != nil {
-		return nil, err
-	}
-	vals := extractFieldOpVals(jsonNode)
-	result, err := doif.NewCheckTypeOpNode(fieldPath, vals)
-	if err != nil {
-		return nil, fmt.Errorf("failed to init check_type op: %w", err)
-	}
-	return result, nil
-}
-
-func extractLogicalOpNode(opName string, jsonNode *simplejson.Json) (doif.Node, error) {
-	var result, operand doif.Node
-	var err error
-	operands := jsonNode.Get("operands")
-	operandsList := make([]doif.Node, 0)
-	for i := range operands.MustArray() {
-		opNode := operands.GetIndex(i)
-		operand, err = extractDoIfNode(opNode)
-		if err != nil {
-			return nil, fmt.Errorf("failed to extract operand node for logical op %q", opName)
-		}
-		operandsList = append(operandsList, operand)
-	}
-	result, err = doif.NewLogicalNode(opName, operandsList)
-	if err != nil {
-		return nil, fmt.Errorf("failed to init logical node: %w", err)
-	}
-	return result, nil
-}
-
-func extractDoIfNode(jsonNode *simplejson.Json) (doif.Node, error) {
-	opNameNode, has := jsonNode.CheckGet("op")
-	if !has {
-		return nil, errors.New(`"op" field not found`)
-	}
-	opName := opNameNode.MustString()
-	if _, has := doIfLogicalOpNodes[opName]; has {
-		return extractLogicalOpNode(opName, jsonNode)
-	} else if _, has := doIfFieldOpNodes[opName]; has {
-		return extractFieldOpNode(opName, jsonNode)
-	} else if _, has := doIfLengthCmpOpNodes[opName]; has {
-		return extractLengthCmpOpNode(opName, jsonNode)
-	} else if _, has := doIfTimestampCmpOpNodes[opName]; has {
-		return extractTsCmpOpNode(opName, jsonNode)
-	} else if opName == doIfCheckTypeOpNode {
-		return extractCheckTypeOpNode(opName, jsonNode)
-	} else {
-		return nil, fmt.Errorf("unknown op %q", opName)
-	}
-}
-
 func extractDoIfChecker(actionJSON *simplejson.Json) (*doif.Checker, error) {
-	if actionJSON.MustMap() == nil {
+	m := actionJSON.MustMap()
+	if m == nil {
 		return nil, nil
 	}
 
-	root, err := extractDoIfNode(actionJSON)
-	if err != nil {
-		return nil, fmt.Errorf("failed to extract nodes: %w", err)
-	}
-	result := doif.NewChecker(root)
-	return result, nil
+	return doif.NewFromMap(m)
 }
 
 func makeActionJSON(actionJSON *simplejson.Json) []byte {

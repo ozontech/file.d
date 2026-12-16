@@ -27,10 +27,16 @@ type Config struct {
 	conn       *ch.Client
 	samples    []Sample
 	sampleTime time.Time
+
+	tableName        string
+	missingTableName string
 }
 
 func (c *Config) Configure(t *testing.T, conf *cfg.Config, pipelineName string) {
 	r := require.New(t)
+
+	c.tableName = "test_table_insert_" + pipelineName
+	c.missingTableName = "test_table_insert_not_exists_" + pipelineName
 	c.ctx, c.cancel = context.WithTimeout(context.Background(), time.Minute*2)
 
 	conn, err := ch.Dial(c.ctx, ch.Options{
@@ -40,31 +46,32 @@ func (c *Config) Configure(t *testing.T, conf *cfg.Config, pipelineName string) 
 	c.conn = conn
 
 	err = conn.Do(c.ctx, ch.Query{
-		Body: `DROP TABLE IF EXISTS test_table_insert`})
+		Body: `DROP TABLE IF EXISTS ` + c.tableName})
 	r.NoError(err)
 
 	err = conn.Do(c.ctx, ch.Query{
-		Body: `CREATE TABLE IF NOT EXISTS test_table_insert
+		Body: `CREATE TABLE IF NOT EXISTS ` + c.tableName + `
 		(
-		    c1 String,
-		    c2 Int8,
-		    c3 Int16,
-		    c4 Nullable(Int16),
-		    c5 Nullable(String),
-		    level Enum8('error'=1, 'warn'=2, 'info'=3, 'debug'=4),
-		    ipv4 Nullable(IPv4),
-		    ipv6 Nullable(IPv6),
-		    ts DateTime,
-		    ts_with_tz DateTime('Europe/Moscow'),
-		    ts64 DateTime64(3),
-		    ts64_auto DateTime64(9, 'UTC'),
-		    ts_rfc3339nano DateTime64(9),
-		    f32 Float32,
-		    f64 Float64,
-		    lc_str LowCardinality(String),
-		    str_arr Array(String),
-		    uuid UUID,
-		    uuid_nullable Nullable(UUID),
+			c1 String,
+			c2 Int8,
+			c3 Int16,
+			c4 Nullable(Int16),
+			c5 Nullable(String),
+			level Enum8('error'=1, 'warn'=2, 'info'=3, 'debug'=4),
+			ipv4 Nullable(IPv4),
+			ipv6 Nullable(IPv6),
+			ts DateTime,
+			ts_with_tz DateTime('Europe/Moscow'),
+			ts64 DateTime64(3),
+			ts64_auto DateTime64(9, 'UTC'),
+			ts_rfc3339nano DateTime64(9),
+			f32 Float32,
+			f64 Float64,
+			lc_str LowCardinality(String),
+			str_arr Array(String),
+			map_str_str Map(String, String),
+			uuid UUID,
+			uuid_nullable Nullable(UUID),
 			created_at DateTime64(6, 'UTC') DEFAULT now()
 		) ENGINE = Memory`,
 	})
@@ -77,6 +84,12 @@ func (c *Config) Configure(t *testing.T, conf *cfg.Config, pipelineName string) 
 	input.Set("watching_dir", c.inputDir)
 	input.Set("filename_pattern", "input.log")
 	input.Set("offsets_file", filepath.Join(offsetsDir, "offsets.yaml"))
+
+	output := conf.Pipelines[pipelineName].Raw.Get("output")
+	output.Set("table", c.missingTableName)
+
+	dq := output.Get("deadqueue")
+	dq.Set("table", c.tableName)
 
 	c.sampleTime = time.Now()
 	c.samples = []Sample{
@@ -96,6 +109,7 @@ func (c *Config) Configure(t *testing.T, conf *cfg.Config, pipelineName string) 
 			F64:          0.6789,
 			LcStr:        "0558cee0-dd11-4304-9a15-1ad53d151fed",
 			StrArr:       &[]string{"improve", "error handling"},
+			MapStrStr:    map[string]string{"key1": "val1", "key2": "val2"},
 			UUID:         uuid.New(),
 			UUIDNullable: uuid.NullUUID{UUID: uuid.New(), Valid: true},
 		},
@@ -115,6 +129,7 @@ func (c *Config) Configure(t *testing.T, conf *cfg.Config, pipelineName string) 
 			F64:          32.02867104,
 			LcStr:        "cc578a55-8f57-4475-9355-67dfccac9e8d",
 			StrArr:       nil,
+			MapStrStr:    nil,
 			UUID:         uuid.New(),
 			UUIDNullable: uuid.NullUUID{},
 		},
@@ -134,6 +149,7 @@ func (c *Config) Configure(t *testing.T, conf *cfg.Config, pipelineName string) 
 			F64:          0.5555555555555555,
 			LcStr:        "cc578a55-8f57-4475-9355-67dfccac9e8d",
 			StrArr:       &[]string{},
+			MapStrStr:    map[string]string{},
 			UUID:         uuid.New(),
 			UUIDNullable: uuid.NullUUID{},
 		},
@@ -165,10 +181,10 @@ func (c *Config) Validate(t *testing.T) {
 	r := require.New(t)
 
 	var rows int
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		cnt := proto.ColUInt64{}
 		err := c.conn.Do(c.ctx, ch.Query{
-			Body: `select count(*) from test_table_insert`,
+			Body: `select count(*) from ` + c.tableName,
 			Result: proto.Results{
 				{Name: "count()", Data: &cnt},
 			},
@@ -202,16 +218,17 @@ func (c *Config) Validate(t *testing.T) {
 		f64         = new(proto.ColFloat64)
 		lcStr       = new(proto.ColStr).LowCardinality()
 		strArr      = new(proto.ColStr).Array()
+		mapStrStr   = proto.NewMap(new(proto.ColStr), new(proto.ColStr))
 		uid         = new(proto.ColUUID)
 		uidNullable = proto.NewColNullable[uuid.UUID](new(proto.ColUUID))
 	)
 	ts64.WithPrecision(proto.PrecisionMilli)
 	ts64Auto.WithPrecision(proto.PrecisionNano)
 
-	i := 0
+	sampleIdx := 0
 	r.NoError(c.conn.Do(c.ctx, ch.Query{
-		Body: `select c1, c2, c3, c4, c5, level, ipv4, ipv6, ts, ts_with_tz, ts64, ts64_auto, ts_rfc3339nano, f32, f64, lc_str, str_arr, uuid, uuid_nullable
-			from test_table_insert
+		Body: `select c1, c2, c3, c4, c5, level, ipv4, ipv6, ts, ts_with_tz, ts64, ts64_auto, ts_rfc3339nano, f32, f64, lc_str, str_arr, map_str_str, uuid, uuid_nullable
+			from ` + c.tableName + `
 			order by c1`,
 		Result: proto.Results{
 			proto.ResultColumn{Name: "c1", Data: c1},
@@ -231,12 +248,14 @@ func (c *Config) Validate(t *testing.T) {
 			proto.ResultColumn{Name: "f64", Data: f64},
 			proto.ResultColumn{Name: "lc_str", Data: lcStr},
 			proto.ResultColumn{Name: "str_arr", Data: strArr},
+			proto.ResultColumn{Name: "map_str_str", Data: mapStrStr},
 			proto.ResultColumn{Name: "uuid", Data: uid},
 			proto.ResultColumn{Name: "uuid_nullable", Data: uidNullable},
 		},
 		OnResult: func(_ context.Context, _ proto.Block) error {
-			for ; i < c1.Rows(); i++ {
-				sample := c.samples[i]
+			for i := 0; i < c1.Rows(); i++ {
+				sample := c.samples[sampleIdx]
+				sampleIdx++
 
 				c1Expected, _ := json.Marshal(sample.C1)
 				a.Equal(string(trim(c1Expected)), c1.Row(i))
@@ -262,6 +281,12 @@ func (c *Config) Validate(t *testing.T) {
 					a.Equal(*sample.StrArr, strArr.Row(i))
 				}
 
+				if len(sample.MapStrStr) == 0 {
+					a.Equal(map[string]string{}, mapStrStr.Row(i))
+				} else {
+					a.Equal(sample.MapStrStr, mapStrStr.Row(i))
+				}
+
 				a.Equal(sample.TSWithTZ.Unix(), tsWithTz.Row(i).Unix())
 				a.Equal("Europe/Moscow", tsWithTz.Row(i).Location().String())
 
@@ -271,7 +296,6 @@ func (c *Config) Validate(t *testing.T) {
 				a.True(ts64Auto.Row(i).After(sample.TS64), "%s before %s", ts64Auto.Row(i).String(), sample.TS64.String()) // we are use set_time plugin and override this value
 				a.Equal("UTC", ts64Auto.Row(i).Location().String())
 			}
-
 			return nil
 		},
 	}))

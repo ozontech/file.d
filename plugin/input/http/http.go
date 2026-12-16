@@ -1,17 +1,17 @@
 package http
 
 import (
-	"crypto/sha1"
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/klauspost/compress/gzip"
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
@@ -19,7 +19,6 @@ import (
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/pipeline/metadata"
 	"github.com/ozontech/file.d/xtls"
-	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
 
@@ -104,14 +103,16 @@ type Plugin struct {
 	readBuffs      sync.Pool
 	eventBuffs     sync.Pool
 
+	stopChan chan struct{}
+
 	// plugin metrics
 
-	successfulAuthTotal   map[string]prometheus.Counter
-	failedAuthTotal       prometheus.Counter
-	errorsTotal           prometheus.Counter
-	bulkRequestsDoneTotal prometheus.Counter
-	requestsInProgress    prometheus.Gauge
-	processBulkSeconds    prometheus.Observer
+	successfulAuthTotal   map[string]*metric.Counter
+	failedAuthTotal       *metric.Counter
+	errorsTotal           *metric.Counter
+	bulkRequestsDoneTotal *metric.Counter
+	requestsInProgress    *metric.Gauge
+	processBulkSeconds    *metric.Histogram
 
 	metaTemplater *metadata.MetaTemplater
 }
@@ -303,6 +304,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 		Addr:    p.config.Address,
 		Handler: http.Handler(p),
 	}
+	p.stopChan = make(chan struct{})
 
 	if p.config.Address != "off" {
 		go p.listenHTTP()
@@ -313,11 +315,11 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	p.bulkRequestsDoneTotal = ctl.RegisterCounter("bulk_requests_done_total", "")
 	p.requestsInProgress = ctl.RegisterGauge("requests_in_progress", "")
 	p.processBulkSeconds = ctl.RegisterHistogram("process_bulk_seconds", "", metric.SecondsBucketsDetailed)
-	p.errorsTotal = ctl.RegisterCounter("input_http_errors", "Total http errors")
+	p.errorsTotal = ctl.RegisterCounter("input_http_errors_total", "Total http errors")
 
 	if p.config.Auth.Strategy_ != StrategyDisabled {
 		httpAuthTotal := ctl.RegisterCounterVec("http_auth_success_total", "", "secret_name")
-		p.successfulAuthTotal = make(map[string]prometheus.Counter, len(p.config.Auth.Secrets))
+		p.successfulAuthTotal = make(map[string]*metric.Counter, len(p.config.Auth.Secrets))
 		for key := range p.config.Auth.Secrets {
 			p.successfulAuthTotal[key] = httpAuthTotal.WithLabelValues(key)
 		}
@@ -338,9 +340,11 @@ func (p *Plugin) listenHTTP() {
 		err = p.server.ListenAndServe()
 	}
 
-	if err != nil {
+	if err != nil && err != http.ErrServerClosed {
 		p.logger.Fatal("input plugin http listening error", zap.String("addr", p.config.Address), zap.Error(err))
 	}
+
+	close(p.stopChan)
 }
 
 func (p *Plugin) newReadBuff() []byte {
@@ -410,7 +414,8 @@ func (p *Plugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		p.failedAuthTotal.Inc()
 		p.errorsTotal.Inc()
-		p.logger.Warn("auth failed",
+		p.logger.Warn(
+			"auth failed",
 			zap.String("user_agent", r.UserAgent()),
 			zap.Any("headers", r.Header),
 			zap.String("remote_addr", r.RemoteAddr),
@@ -578,6 +583,14 @@ func (p *Plugin) processChunk(sourceID pipeline.SourceID, readBuff []byte, event
 }
 
 func (p *Plugin) Stop() {
+	err := p.server.Shutdown(context.Background())
+	if err != nil {
+		p.logger.Fatal("failed to shutdown http input plugin server", zap.Error(err))
+	}
+
+	if p.config.Address != "off" {
+		<-p.stopChan
+	}
 }
 
 func (p *Plugin) Commit(_ *pipeline.Event) {
@@ -683,34 +696,29 @@ func newMetaInformation(login string, ip net.IP, r *http.Request) metaInformatio
 }
 
 func (m metaInformation) GetData() map[string]any {
-	contentLength := fmt.Sprintf("%d", m.request.ContentLength)
-	encodedParams := m.params.Encode()
-	remoteAddress := m.remoteAddr
-	result := fmt.Sprintf("%s|%s|%s", contentLength, encodedParams, remoteAddress)
-	requestUuid, _ := stringToUUID(result)
-
 	return map[string]any{
 		"login":        m.login,
 		"remote_addr":  m.remoteAddr,
 		"request":      m.request,
 		"params":       m.params,
-		"request_uuid": requestUuid.String(),
+		"headers":      m.request.Header,
+		"request_uuid": m.cacheKey(),
 	}
 }
 
-func stringToUUID(input string) (uuid.UUID, error) {
-	hash := sha1.New()
-	_, err := hash.Write([]byte(input))
-	if err != nil {
-		return uuid.UUID{}, err
-	}
+func (m metaInformation) GetCacheKey() uint64 {
+	return m.cacheKey()
+}
 
-	hashBytes := hash.Sum(nil)
+func (m metaInformation) cacheKey() uint64 {
+	contentLength := strconv.FormatInt(m.request.ContentLength, 10)
 
-	var u uuid.UUID
-	copy(u[:], hashBytes[:16])
-
-	return u, nil
+	return metadata.Hash(
+		contentLength,
+		m.params.Encode(),
+		m.remoteAddr.String(),
+		url.Values(m.request.Header).Encode(),
+	)
 }
 
 /*{ meta-params
@@ -722,5 +730,7 @@ func stringToUUID(input string) (uuid.UUID, error) {
 
 **`params`**  *`url.Values`*
 
-**`request_uuid`**  *`string`*
+**`headers`**  *`http.Header`*
+
+**`request_uuid`**  *`uint64`*
 }*/

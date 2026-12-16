@@ -1,6 +1,8 @@
 # Loki output
 It sends the logs batches to Loki using HTTP API.
 
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
 ### Config params
 **`address`** *`string`* *`required`* 
 
@@ -137,14 +139,26 @@ File.d will fall with non-zero exit code or skip message (see fatal_on_failed_in
 
 **`fatal_on_failed_insert`** *`bool`* *`default=false`* 
 
-After an insert error, fall with a non-zero exit code or not
-**Experimental feature**
+After an insert error, fall with a non-zero exit code or not. A configured deadqueue disables fatal exits.
 
 <br>
 
 **`retention_exponentially_multiplier`** *`int`* *`default=2`* 
 
 Multiplier for exponential increase of retention between retries
+
+<br>
+
+**`ban_period`** *`cfg.Duration`* *`default=10s`* 
+
+Period for which addresses will be banned in case of unavailability.
+If set to 0, circuit breaker is disabled.
+
+<br>
+
+**`reconnect_interval`** *`cfg.Duration`* *`default=5s`* 
+
+Interval for checking banned endpoints.
 
 <br>
 

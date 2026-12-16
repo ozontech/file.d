@@ -2,15 +2,14 @@ package kafka
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/ozontech/file.d/cfg"
+	"github.com/ozontech/file.d/encoder"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/ozontech/file.d/xoauth"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -18,6 +17,8 @@ import (
 
 /*{ introduction
 It sends the event batches to kafka brokers using `franz-go` lib.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
 }*/
 
 const (
@@ -30,16 +31,22 @@ type data struct {
 }
 
 type Plugin struct {
-	logger       *zap.SugaredLogger
+	logger       *zap.Logger
 	config       *Config
 	avgEventSize int
 	controller   pipeline.OutputPluginController
 
-	client  KafkaClient
-	batcher *pipeline.RetriableBatcher
+	client      KafkaClient
+	encoder     encoder.Encoder
+	batcher     *pipeline.RetriableBatcher
+	router      *pipeline.Router
+	tokenSource xoauth.TokenSource
+
+	ctx        context.Context
+	cancelFunc context.CancelFunc
 
 	// plugin metrics
-	sendErrorMetric prometheus.Counter
+	sendErrorMetric *metric.Counter
 }
 
 // ! config-params
@@ -97,10 +104,40 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
+	// > Timeout for the produce request
+	Timeout  cfg.Duration `json:"timeout" default:"15s" parse:"duration"` // *
+	Timeout_ time.Duration
+
+	// > @3@4@5@6
+	// >
 	// > The maximum permitted size of a message.
 	// > Should be set equal to or smaller than the broker's `message.max.bytes`.
 	MaxMessageBytes  cfg.Expression `json:"max_message_bytes" default:"1000000" parse:"expression"` // *
 	MaxMessageBytes_ int
+
+	// > @3@4@5@6
+	// >
+	// > Configure event serialization before sending.
+	// > Includes:
+	// > 1) `type` - codec to use for serializing events (`json` by default):
+	// > * `json` - serializes the full event as a JSON object.
+	// > * `raw`  - extracts a single field and sends its value as-is (unquoted
+	// >   for string fields, encoded JSON otherwise). If the field is missing an
+	// >   empty value is sent and a warning is logged.
+	// > 2) `params` - encoder parameters, keyed by encoder type:
+	// > * `json` - none.
+	// > * `raw`:
+	// >   * `field` - event field to extract (default `message`); supports
+	// >     nested paths such as `log.message`.
+	// >
+	// > Example sending only the `message` field as a raw value:
+	// > ```yaml
+	// > encoding:
+	// >   type: raw
+	// >   params:
+	// >     field: message
+	// > ```
+	Encoding encoder.EncodingConfig `json:"encoding" child:"true"` // *
 
 	// > @3@4@5@6
 	// >
@@ -116,12 +153,17 @@ type Config struct {
 	// >
 	// > Retries of insertion. If File.d cannot insert for this number of attempts,
 	// > File.d will fall with non-zero exit code or skip message (see fatal_on_failed_insert).
+	// >
+	// > There are situations when one of the brokers is disconnected and the client does not have time to
+	// > update the metadata before all the remaining retries are finished. To avoid this situation,
+	// > the client.ForceMetadataRefresh() function is used for some ProduceSync errors:
+	// > - kerr.LeaderNotAvailable - There is no leader for this topic-partition as we are in the middle of a leadership election.
+	// > - kerr.NotLeaderForPartition - This server is not the leader for that topic-partition.
 	Retry int `json:"retry" default:"10"` // *
 
 	// > @3@4@5@6
 	// >
-	// > After an insert error, fall with a non-zero exit code or not
-	// > **Experimental feature**
+	// > After an insert error, fall with a non-zero exit code or not. A configured deadqueue disables fatal exits.
 	FatalOnFailedInsert bool `json:"fatal_on_failed_insert" default:"false"` // *
 
 	// > @3@4@5@6
@@ -143,7 +185,7 @@ type Config struct {
 	// > @3@4@5@6
 	// >
 	// > SASL mechanism to use.
-	SaslMechanism string `json:"sasl_mechanism" default:"SCRAM-SHA-512" options:"PLAIN|SCRAM-SHA-256|SCRAM-SHA-512"` // *
+	SaslMechanism string `json:"sasl_mechanism" default:"SCRAM-SHA-512" options:"PLAIN|SCRAM-SHA-256|SCRAM-SHA-512|AWS_MSK_IAM|OAUTHBEARER"` // *
 
 	// > @3@4@5@6
 	// >
@@ -154,6 +196,29 @@ type Config struct {
 	// >
 	// > SASL password.
 	SaslPassword string `json:"sasl_password" default:"password"` // *
+
+	// > @3@4@5@6
+	// >
+	// > SASL OAUTHBEARER config. It works only if `sasl_mechanism:"OAUTHBEARER"`.
+	// >> There are 2 options - a static token or a dynamically updated.
+	// >
+	// > `OAuthConfig` params:
+	// > * **`token`** *`string`* - static token
+	// >
+	// > * **`client_id`** *`string`* - client ID
+	// > * **`client_secret`** *`string`* - client secret
+	// > * **`token_url`** *`string`* - resource server's token endpoint URL
+	// > * **`scopes`** *`[]string`* - optional requested permissions
+	// > * **`auth_style`** *`string`* *`default=params`* *`options=params|header`* - specifies how the endpoint wants the client ID & client secret sent
+	// >
+	// > * **`tls`** *`TLSConfig`* - tls config
+	// >
+	// > `TLSConfig` params:
+	// > * **`ca_cert`** *`string`* - path or content of a PEM-encoded CA file
+	// > * **`client_cert`** *`string`* - path or content of a PEM-encoded client certificate file
+	// > * **`client_key`** *`string`* - path or content of a PEM-encoded client key file
+	// > * **`insecure`** *`bool`* - if set, the token issuer will skip SSL/TLS verification
+	SaslOAuth cfg.KafkaClientOAuthConfig `json:"sasl_oauth" child:"true"` // *
 
 	// > @3@4@5@6
 	// >
@@ -198,6 +263,7 @@ func (c *Config) GetSaslConfig() cfg.KafkaClientSaslConfig {
 		SaslMechanism: c.SaslMechanism,
 		SaslUsername:  c.SaslUsername,
 		SaslPassword:  c.SaslPassword,
+		SaslOAuth:     c.SaslOAuth,
 	}
 }
 
@@ -227,18 +293,33 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
 	p.config = config.(*Config)
-	p.logger = params.Logger
+	p.logger = params.Logger.Desugar()
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
 	p.controller = params.Controller
 	p.registerMetrics(params.MetricCtl)
+	p.ctx, p.cancelFunc = context.WithCancel(context.Background())
 
 	if p.config.Retention_ < 1 {
 		p.logger.Fatal("'retention' can't be <1")
 	}
 
-	p.logger.Infof("workers count=%d, batch size=%d", p.config.WorkersCount_, p.config.BatchSize_)
+	var err error
+	p.encoder, err = encoder.NewEncoder(p.config.Encoding)
+	if err != nil {
+		p.logger.Fatal("can't create encoder", zap.Error(err))
+	}
 
-	p.client = NewClient(p.config, p.logger.Desugar())
+	p.logger.Info("starting",
+		zap.Int("workers_count", p.config.WorkersCount_),
+		zap.Int("batch_size", p.config.BatchSize_),
+	)
+
+	p.tokenSource, err = cfg.GetKafkaClientOAuthTokenSource(p.ctx, p.config)
+	if err != nil {
+		p.logger.Fatal("can't create oauth token source", zap.Error(err))
+	}
+
+	p.client = NewClient(p.ctx, p.config, p.logger, p.tokenSource)
 
 	batcherOpts := pipeline.BatcherOptions{
 		PipelineName:   params.PipelineName,
@@ -251,23 +332,29 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 		MetricCtl:      params.MetricCtl,
 	}
 
+	p.router = params.Router
 	backoffOpts := pipeline.BackoffOpts{
-		MinRetention: p.config.Retention_,
-		Multiplier:   float64(p.config.RetentionExponentMultiplier),
-		AttemptNum:   p.config.Retry,
+		MinRetention:         p.config.Retention_,
+		Multiplier:           float64(p.config.RetentionExponentMultiplier),
+		AttemptNum:           p.config.Retry,
+		IsDeadQueueAvailable: p.router.IsDeadQueueAvailable(),
 	}
 
-	onError := func(err error) {
+	onError := func(err error, events []*pipeline.Event) {
 		var level zapcore.Level
-		if p.config.FatalOnFailedInsert {
+		if p.config.FatalOnFailedInsert && !p.router.IsDeadQueueAvailable() {
 			level = zapcore.FatalLevel
 		} else {
 			level = zapcore.ErrorLevel
 		}
 
-		p.logger.Desugar().Log(level, "can't write batch",
+		p.logger.Log(level, "can't write batch",
 			zap.Int("retries", p.config.Retry),
 		)
+
+		for i := range events {
+			p.router.Fail(events[i])
+		}
 	}
 
 	p.batcher = pipeline.NewRetriableBatcher(
@@ -277,7 +364,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 		onError,
 	)
 
-	p.batcher.Start(context.TODO())
+	p.batcher.Start(p.ctx)
 }
 
 func (p *Plugin) Out(event *pipeline.Event) {
@@ -285,7 +372,7 @@ func (p *Plugin) Out(event *pipeline.Event) {
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
-	p.sendErrorMetric = ctl.RegisterCounter("output_kafka_send_errors", "Total Kafka send errors")
+	p.sendErrorMetric = ctl.RegisterCounter("output_kafka_send_errors_total", "Total Kafka send errors")
 }
 
 func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) error {
@@ -305,8 +392,17 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) err
 	outBuf := data.outBuf[:0]
 	start := 0
 	i := 0
+
+	ctx, cancel := context.WithTimeout(p.ctx, p.config.Timeout_)
+	defer cancel()
+
 	batch.ForEach(func(event *pipeline.Event) {
-		outBuf, start = event.Encode(outBuf)
+		start = len(outBuf)
+		var err error
+		outBuf, err = p.encoder.Encode(event, outBuf)
+		if err != nil {
+			p.logger.Warn("can't encode event, sending empty value", zap.Error(err))
+		}
 
 		topic := p.config.DefaultTopic
 		if p.config.UseTopicField {
@@ -322,14 +418,12 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) err
 		data.messages[i].Timestamp = time.Now()
 		data.messages[i].Value = outBuf[start:]
 		data.messages[i].Topic = topic
+		data.messages[i].Context = nil // cause we set context on produce batch
 		i++
 	})
 
-	if err := p.client.ProduceSync(context.Background(), data.messages[:i]...).FirstErr(); err != nil {
-		if errors.Is(err, kerr.LeaderNotAvailable) {
-			p.client.ForceMetadataRefresh()
-		}
-		p.logger.Errorf("can't write batch: %v", err)
+	if err := p.client.ProduceSync(ctx, data.messages[:i]...).FirstErr(); err != nil {
+		p.logger.Error("can't write batch", zap.Error(err))
 		p.sendErrorMetric.Inc()
 		return err
 	}
@@ -338,6 +432,12 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) err
 }
 
 func (p *Plugin) Stop() {
+	p.logger.Info("stopping")
+
 	p.batcher.Stop()
+	p.cancelFunc()
 	p.client.Close()
+	if p.tokenSource != nil {
+		p.tokenSource.Stop()
+	}
 }

@@ -7,7 +7,9 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
@@ -16,7 +18,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
@@ -79,6 +80,13 @@ func TestWorkerWork(t *testing.T) {
 			readBufferSize:     1024,
 			expData:            "abc\n",
 		},
+		{
+			name:           "should_ok_when_read_1_line_without_newline",
+			maxEventSize:   1024,
+			inFile:         "abc",
+			readBufferSize: 1024,
+			expData:        "",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -101,10 +109,10 @@ func TestWorkerWork(t *testing.T) {
 				lastEventSeq:   0,
 				isVirgin:       false,
 				isDone:         false,
-				shouldSkip:     *atomic.NewBool(false),
+				shouldSkip:     atomic.Bool{},
 				mu:             &sync.Mutex{},
 			}
-			ctl := metric.NewCtl("test", prometheus.NewRegistry())
+			ctl := metric.NewCtl("test", prometheus.NewRegistry(), 0, 0)
 			metrics := newMetricCollection(
 				ctl.RegisterCounter("worker1", "help_test"),
 				ctl.RegisterCounter("worker2", "help_test"),
@@ -280,12 +288,12 @@ func TestWorkerWorkMultiData(t *testing.T) {
 
 			job := &Job{
 				file:       f,
-				shouldSkip: *atomic.NewBool(false),
+				shouldSkip: atomic.Bool{},
 				offsets:    pipeline.SliceMap{},
 				mu:         &sync.Mutex{},
 			}
 
-			ctl := metric.NewCtl("test", prometheus.NewRegistry())
+			ctl := metric.NewCtl("test", prometheus.NewRegistry(), 0, 0)
 			metrics := newMetricCollection(
 				ctl.RegisterCounter("worker1", "help_test"),
 				ctl.RegisterCounter("worker2", "help_test"),
@@ -354,7 +362,7 @@ func TestNewMetaInformation(t *testing.T) {
 			inode:           12345,
 			parseK8sMeta:    false,
 			expectError:     false,
-			expectedK8sMeta: &k8s_meta.K8sMetaInformation{},
+			expectedK8sMeta: nil,
 		},
 		{
 			name:            "Invalid inputs without K8s metadata",
@@ -363,7 +371,7 @@ func TestNewMetaInformation(t *testing.T) {
 			inode:           0,
 			parseK8sMeta:    false,
 			expectError:     false,
-			expectedK8sMeta: &k8s_meta.K8sMetaInformation{}, // No K8s metadata expected
+			expectedK8sMeta: nil, // No K8s metadata expected
 		},
 		{
 			name:            "Invalid K8s metadata parsing",
@@ -388,6 +396,7 @@ func TestNewMetaInformation(t *testing.T) {
 				assert.Equal(t, tt.filename, metaInfo.filename)
 				assert.Equal(t, tt.symlink, metaInfo.symlink)
 				assert.Equal(t, uint64(tt.inode), metaInfo.inode)
+				assert.NotNil(t, metaInfo.GetCacheKey())
 
 				if tt.parseK8sMeta {
 					assert.Equal(t, tt.expectedK8sMeta.PodName, metaInfo.k8sMetadata.PodName)
@@ -400,6 +409,58 @@ func TestNewMetaInformation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMetaInformationGetCacheKeyDifferentFiles(t *testing.T) {
+	k8s_meta.DisableMetaUpdates = true
+
+	newMeta := func(t *testing.T, filename, symlink string, inode inodeID) metaInformation {
+		t.Helper()
+		metaInfo, err := newMetaInformation(filename, symlink, inode, false)
+		require.NoError(t, err)
+		return metaInfo
+	}
+
+	fileA := newMeta(t, "/var/log/service-a.log", "", 111)
+	fileB := newMeta(t, "/var/log/service-b.log", "", 222)
+
+	assert.NotEqual(t, fileA.GetCacheKey(), fileB.GetCacheKey(), "files with different name and inode must have different cache keys")
+
+	sameNameDifferentInode := newMeta(t, "/var/log/service-a.log", "", 333)
+	assert.NotEqual(t, fileA.GetCacheKey(), sameNameDifferentInode.GetCacheKey(), "same name with different inode must have different cache keys")
+
+	sameNameSameInodeDifferentSymlink := newMeta(t, "/var/log/service-a.log", "/k8s-logs/service-a.log", 111)
+	assert.NotEqual(t, fileA.GetCacheKey(), sameNameSameInodeDifferentSymlink.GetCacheKey(), "same name and inode with different symlink must have different cache keys")
+
+	identical := newMeta(t, "/var/log/service-a.log", "", 111)
+	assert.Equal(t, fileA.GetCacheKey(), identical.GetCacheKey(), "identical meta information must produce the same cache key")
+}
+
+func TestMetaInformationGetCacheKeyK8sMetadata(t *testing.T) {
+	k8s_meta.DisableMetaUpdates = true
+
+	newK8sMeta := func(t *testing.T, filename, symlink string, inode inodeID) metaInformation {
+		t.Helper()
+		metaInfo, err := newMetaInformation(filename, symlink, inode, true)
+		require.NoError(t, err)
+		return metaInfo
+	}
+
+	fileA := newK8sMeta(t,
+		"/var/log/pods/sre_pod-a_duty-bot-4e0301b633eaa2bfdcafdeba59ba0c72a3815911a6a820bf273534b0f32d98e0.log", "", 111)
+	fileB := newK8sMeta(t,
+		"/var/log/pods/sre_pod-b_duty-bot-4e0301b633eaa2bfdcafdeba59ba0c72a3815911a6a820bf273534b0f32d98e0.log", "", 222)
+
+	assert.NotEqual(t, fileA.GetCacheKey(), fileB.GetCacheKey(), "different k8s metadata must produce different cache keys")
+
+	sameK8sDifferentPath := newK8sMeta(t,
+		"/other/path/sre_pod-a_duty-bot-4e0301b633eaa2bfdcafdeba59ba0c72a3815911a6a820bf273534b0f32d98e0.log", "/k8s-logs/x.log", 999)
+
+	assert.Equal(t, fileA.GetCacheKey(), sameK8sDifferentPath.GetCacheKey(), "same k8s metadata must produce the same cache key regardless of file path, symlink and inode")
+
+	identicalA := newK8sMeta(t,
+		"/var/log/pods/sre_pod-a_duty-bot-4e0301b633eaa2bfdcafdeba59ba0c72a3815911a6a820bf273534b0f32d98e0.log", "", 111)
+	assert.Equal(t, fileA.GetCacheKey(), identicalA.GetCacheKey(), "identical k8s meta information must produce the same cache key")
 }
 
 func TestGetData(t *testing.T) {
@@ -457,6 +518,103 @@ func TestGetData(t *testing.T) {
 				if data[key] != expectedValue {
 					t.Errorf("expected %s: %v, got: %v", key, expectedValue, data[key])
 				}
+			}
+		})
+	}
+}
+
+func TestWorkerRemoveAfter(t *testing.T) {
+	tests := []struct {
+		name          string
+		removeAfter   time.Duration
+		fileRemoved   bool
+		fileIsChanged bool
+	}{
+		{
+			name: "is_not_set",
+		},
+		{
+			name:        "remove_after",
+			removeAfter: 5 * time.Second,
+			fileRemoved: true,
+		},
+		{
+			name:          "dont_remove_after_append",
+			removeAfter:   5 * time.Second,
+			fileRemoved:   false,
+			fileIsChanged: true,
+		},
+		{
+			name:        "dont_remove_after",
+			removeAfter: 1 * time.Hour,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, err := os.CreateTemp("/tmp", "worker_test")
+			require.NoError(t, err)
+			info, err := f.Stat()
+			require.NoError(t, err)
+			defer os.Remove(path.Join("/tmp", info.Name()))
+
+			str := "abc\n"
+			_, _ = fmt.Fprint(f, str)
+			_, err = f.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+			job := &Job{
+				file:           f,
+				inode:          getInode(info),
+				sourceID:       0,
+				filename:       f.Name(),
+				symlink:        "",
+				ignoreEventsLE: 0,
+				lastEventSeq:   0,
+				isVirgin:       false,
+				isDone:         false,
+				shouldSkip:     atomic.Bool{},
+				mu:             &sync.Mutex{},
+			}
+
+			if tt.removeAfter > 0 {
+				job.eofReadInfo.setTimestamp(time.Now().Add(-5 * time.Minute))
+			}
+
+			if !tt.fileIsChanged {
+				job.eofReadInfo.setOffset(int64(len(str)))
+			}
+			ctl := metric.NewCtl("test", prometheus.NewRegistry(), 0, 0)
+			metrics := newMetricCollection(
+				ctl.RegisterCounter("worker1", "help_test"),
+				ctl.RegisterCounter("worker2", "help_test"),
+				ctl.RegisterGauge("worker3", "help_test"),
+				ctl.RegisterGauge("worker4", "help_test"),
+			)
+			logger := zap.L().Sugar().With("fd")
+			jp := NewJobProvider(&Config{}, metrics, logger)
+			jp.jobsChan = make(chan *Job, 2)
+			jp.jobs = map[pipeline.SourceID]*Job{
+				1: job,
+			}
+			jp.jobsChan <- job
+			jp.jobsChan <- nil
+
+			maxEventSize := 1024
+			readBufferSize := 1024
+
+			w := &worker{
+				maxEventSize: maxEventSize,
+			}
+			if tt.removeAfter > 0 {
+				jp.config.RemoveAfter_ = tt.removeAfter
+			}
+			inputer := inputerMock{}
+
+			w.work(&inputer, jp, readBufferSize, logger)
+			jp.maintenanceJob(job)
+			if tt.fileRemoved {
+				assert.NoFileExists(t, f.Name())
+			} else {
+				assert.FileExists(t, f.Name())
 			}
 		})
 	}

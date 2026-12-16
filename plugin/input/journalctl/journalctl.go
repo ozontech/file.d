@@ -10,7 +10,6 @@ import (
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/offset"
 	"github.com/ozontech/file.d/pipeline"
-	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
 
@@ -27,9 +26,9 @@ type Plugin struct {
 	logger        *zap.Logger
 
 	//  plugin metrics
-	offsetErrorsMetric        prometheus.Counter
-	journalCtlStopErrorMetric prometheus.Counter
-	readerErrorsMetric        prometheus.Counter
+	offsetErrorsMetric        *metric.Counter
+	journalCtlStopErrorMetric *metric.Counter
+	readerErrorsMetric        *metric.Counter
 }
 
 type Config struct {
@@ -107,9 +106,9 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
-	p.offsetErrorsMetric = ctl.RegisterCounter("input_journalctl_offset_errors", "Number of errors occurred when saving/loading offset")
-	p.journalCtlStopErrorMetric = ctl.RegisterCounter("input_journalctl_stop_errors", "Total journalctl stop errors")
-	p.readerErrorsMetric = ctl.RegisterCounter("input_journalctl_reader_errors", "Total reader errors")
+	p.offsetErrorsMetric = ctl.RegisterCounter("input_journalctl_offset_errors_total", "Number of errors occurred when saving/loading offset")
+	p.journalCtlStopErrorMetric = ctl.RegisterCounter("input_journalctl_stop_errors_total", "Total journalctl stop errors")
+	p.readerErrorsMetric = ctl.RegisterCounter("input_journalctl_reader_errors_total", "Total reader errors")
 }
 
 func (p *Plugin) Stop() {

@@ -1,6 +1,7 @@
 package throttle
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -8,6 +9,8 @@ import (
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 )
+
+const EPS = 1e-9
 
 type inMemoryLimiter struct {
 	limit   complexLimit
@@ -59,7 +62,7 @@ func newInMemoryLimiter(
 func (l *inMemoryLimiter) sync() {}
 
 func (l *inMemoryLimiter) isAllowed(event *pipeline.Event, ts time.Time) bool {
-	limit := atomic.LoadInt64(&l.limit.value)
+	limit := l.getLimit()
 
 	// limit value fast check without races
 	if limit < 0 {
@@ -174,7 +177,7 @@ func (l *inMemoryLimiter) updateDistribution(distribution limitDistributionCfg) 
 	if distribution.isEmpty() && l.limit.distributions.size() == 0 {
 		return nil
 	}
-	ld, err := parseLimitDistribution(distribution, atomic.LoadInt64(&l.limit.value))
+	ld, err := parseLimitDistribution(distribution, l.getLimit())
 	if err != nil {
 		return err
 	}
@@ -183,7 +186,7 @@ func (l *inMemoryLimiter) updateDistribution(distribution limitDistributionCfg) 
 	defer l.unlock()
 
 	// recreate buckets
-	if l.limit.distributions.size() == 0 && ld.size() > 0 || l.limit.distributions.size() > 0 && ld.size() == 0 {
+	if l.limit.distributions.size() != ld.size() {
 		l.buckets = newBuckets(
 			l.buckets.getCount(),
 			ld.size()+1, // +1 because of default distribution
@@ -234,6 +237,37 @@ func (l *inMemoryLimiter) bucketsInterval() time.Duration {
 
 func (l *inMemoryLimiter) bucketsMinID() int {
 	return l.buckets.getMinID()
+}
+
+func (l *inMemoryLimiter) getLimitCfg() limitCfg {
+	return limitCfg{}
+}
+
+func (l *inMemoryLimiter) getLimit() int64 {
+	return atomic.LoadInt64(&l.limit.value)
+}
+
+func (l *inMemoryLimiter) isLimitCfgChanged(curLimit int64, curDistribution []limitDistributionRatio) bool {
+	if l.getLimit() != curLimit {
+		return true
+	}
+
+	curDistributionsCount := 0
+
+	l.lock()
+	defer l.unlock()
+	for _, ldRatio := range curDistribution {
+		curDistributionsCount += len(ldRatio.Values)
+		for _, fieldValue := range ldRatio.Values {
+			idx, has := l.limit.distributions.idxByKey[fieldValue]
+			if !has || math.Abs(l.limit.distributions.distributions[idx].ratio-ldRatio.Ratio) > EPS {
+				return true
+			}
+		}
+	}
+	distributionsCount := len(l.limit.distributions.idxByKey)
+
+	return distributionsCount != curDistributionsCount
 }
 
 func (l *inMemoryLimiter) setNowFn(fn func() time.Time) {

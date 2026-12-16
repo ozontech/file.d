@@ -15,14 +15,17 @@ import (
 	"github.com/ozontech/file.d/e2e/file_es_split"
 	"github.com/ozontech/file.d/e2e/file_file"
 	"github.com/ozontech/file.d/e2e/file_loki"
+	"github.com/ozontech/file.d/e2e/file_socket"
 	"github.com/ozontech/file.d/e2e/http_file"
 	"github.com/ozontech/file.d/e2e/join_throttle"
 	"github.com/ozontech/file.d/e2e/kafka_auth"
 	"github.com/ozontech/file.d/e2e/kafka_file"
+	"github.com/ozontech/file.d/e2e/redis_clients"
 	"github.com/ozontech/file.d/e2e/split_join"
 	"github.com/ozontech/file.d/fd"
 	_ "github.com/ozontech/file.d/plugin/action/add_file_name"
 	_ "github.com/ozontech/file.d/plugin/action/add_host"
+	_ "github.com/ozontech/file.d/plugin/action/cardinality"
 	_ "github.com/ozontech/file.d/plugin/action/convert_date"
 	_ "github.com/ozontech/file.d/plugin/action/convert_log_level"
 	_ "github.com/ozontech/file.d/plugin/action/convert_utf8_bytes"
@@ -47,6 +50,7 @@ import (
 	_ "github.com/ozontech/file.d/plugin/action/set_time"
 	_ "github.com/ozontech/file.d/plugin/action/split"
 	_ "github.com/ozontech/file.d/plugin/action/throttle"
+	_ "github.com/ozontech/file.d/plugin/action/transform"
 	_ "github.com/ozontech/file.d/plugin/input/dmesg"
 	_ "github.com/ozontech/file.d/plugin/input/fake"
 	_ "github.com/ozontech/file.d/plugin/input/file"
@@ -60,10 +64,12 @@ import (
 	_ "github.com/ozontech/file.d/plugin/output/elasticsearch"
 	_ "github.com/ozontech/file.d/plugin/output/file"
 	_ "github.com/ozontech/file.d/plugin/output/gelf"
+	_ "github.com/ozontech/file.d/plugin/output/http"
 	_ "github.com/ozontech/file.d/plugin/output/kafka"
 	_ "github.com/ozontech/file.d/plugin/output/loki"
 	_ "github.com/ozontech/file.d/plugin/output/postgres"
 	_ "github.com/ozontech/file.d/plugin/output/s3"
+	_ "github.com/ozontech/file.d/plugin/output/socket"
 	_ "github.com/ozontech/file.d/plugin/output/splunk"
 	_ "github.com/ozontech/file.d/plugin/output/stdout"
 	"github.com/stretchr/testify/assert"
@@ -80,9 +86,11 @@ type e2eTest interface {
 }
 
 type E2ETest struct {
-	name    string
-	cfgPath string
 	e2eTest
+
+	name          string
+	cfgPath       string
+	onlyConfigure bool
 }
 
 func TestE2EStabilityWorkCase(t *testing.T) {
@@ -93,7 +101,8 @@ func TestE2EStabilityWorkCase(t *testing.T) {
 				Brokers:    []string{"localhost:9093"},
 				SslEnabled: true,
 			},
-			cfgPath: "./kafka_auth/config.yml",
+			cfgPath:       "./kafka_auth/config.yml",
+			onlyConfigure: true,
 		},
 		{
 			name: "kafka_auth",
@@ -101,7 +110,8 @@ func TestE2EStabilityWorkCase(t *testing.T) {
 				Brokers:    []string{"localhost:9095"},
 				SslEnabled: false,
 			},
-			cfgPath: "./kafka_auth/config.yml",
+			cfgPath:       "./kafka_auth/config.yml",
+			onlyConfigure: true,
 		},
 		{
 			name: "file_file",
@@ -150,6 +160,11 @@ func TestE2EStabilityWorkCase(t *testing.T) {
 			cfgPath: "./file_clickhouse/config.yml",
 		},
 		{
+			name:    "file_clickhouse_main_output_no_available_hosts_dlq",
+			e2eTest: &file_clickhouse.Config{},
+			cfgPath: "./file_clickhouse/config_main_output_no_available_hosts_dlq.yml",
+		},
+		{
 			name: "file_elasticsearch",
 			e2eTest: &file_elasticsearch.Config{
 				Count:    10,
@@ -170,13 +185,50 @@ func TestE2EStabilityWorkCase(t *testing.T) {
 			e2eTest: &file_loki.Config{},
 			cfgPath: "./file_loki/config.yml",
 		},
+		{
+			name:          "redis_clients",
+			e2eTest:       &redis_clients.Config{},
+			cfgPath:       "./redis_clients/config.yml",
+			onlyConfigure: true,
+		},
+		{
+			name: "file_socket_tcp",
+			e2eTest: &file_socket.Config{
+				Count:   10,
+				Network: "tcp",
+				Address: ":9202",
+			},
+			cfgPath: "./file_socket/config_tcp.yml",
+		},
+		{
+			name: "file_socket_udp",
+			e2eTest: &file_socket.Config{
+				Count:   10,
+				Network: "udp",
+				Address: ":9203",
+			},
+			cfgPath: "./file_socket/config_udp.yml",
+		},
 	}
 
 	for num, test := range testsList {
 		test := test
 		num := num
 		t.Run(test.name, func(t *testing.T) {
-			fd := startForTest(t, test, num)
+			conf := cfg.NewConfigFromFiles([]string{test.cfgPath})
+			if _, ok := conf.Pipelines[test.name]; !ok {
+				log.Fatalf("pipeline name must be named the same as the name of the test")
+			}
+			test.Configure(t, conf, test.name)
+			if test.onlyConfigure {
+				return
+			}
+
+			port := 15080 + num
+			// for each file.d its own port
+			fd := fd.New(conf, ":"+strconv.Itoa(port))
+			fd.Start()
+
 			t.Parallel()
 			test.Send(t)
 			test.Validate(t)
@@ -186,19 +238,4 @@ func TestE2EStabilityWorkCase(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
-}
-
-func startForTest(t *testing.T, test E2ETest, num int) *fd.FileD {
-	conf := cfg.NewConfigFromFile([]string{test.cfgPath})
-	if _, ok := conf.Pipelines[test.name]; !ok {
-		log.Fatalf("pipeline name must be named the same as the name of the test")
-	}
-	test.Configure(t, conf, test.name)
-
-	port := 15080 + num
-
-	// for each file.d its own port
-	filed := fd.New(conf, ":"+strconv.Itoa(port))
-	filed.Start()
-	return filed
 }

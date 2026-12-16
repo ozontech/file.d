@@ -2,19 +2,19 @@ package throttle
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/go-redis/redis"
-	"github.com/ozontech/file.d/xtime"
-	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
+	"github.com/ozontech/file.d/xredis"
+	"github.com/ozontech/file.d/xtime"
 )
 
 const defaultThrottleKey = "default"
@@ -23,6 +23,7 @@ var (
 	// limiters should be shared across pipeline, so let's have a map by namespace and limiter name
 	limiters   = map[string]*limitersMap{}
 	limitersMu = &sync.RWMutex{}
+	limitFiles = make(map[string]string)
 )
 
 const (
@@ -50,7 +51,7 @@ type Plugin struct {
 	rules       []*rule
 
 	// plugin metrics
-	limitersMapSizeMetric prometheus.Gauge
+	limitersMapSizeMetric *metric.Gauge
 	limitDistrMetrics     *limitDistributionMetrics
 }
 
@@ -166,16 +167,43 @@ type Config struct {
 	LimitDistribution LimitDistributionConfig `json:"limit_distribution" child:"true"` // *
 }
 
+const (
+	redisClientTypeBase    = "base"
+	redisClientTypeRing    = "ring"
+	redisClientTypeCluster = "cluster"
+
+	redisReadOnlyRoutingLatency = "latency"
+	redisReadOnlyRoutingRandom  = "random"
+)
+
 type RedisBackendConfig struct {
 	// > @3@4@5@6
 	// >
-	// Аddress of redis server. Format: HOST:PORT.
+	// > Redis client type.
+	ClientType string `json:"client_type" default:"base" options:"base|ring|cluster"` // *
+
+	// > @3@4@5@6
+	// >
+	// > Аddresses of redis server, separated by `,`. Address format: HOST:PORT.
 	Endpoint string `json:"endpoint"` // *
 
 	// > @3@4@5@6
 	// >
 	// > Password to redis server.
 	Password string `json:"password"` // *
+
+	// > @3@4@5@6
+	// >
+	// > Read only routing. Only for `client_type: cluster`.
+	// > - `off` - Disable read-only commands on slave nodes
+	// > - `latency` - Allows routing read-only commands to the closest master or slave node
+	// > - `random` - Allows routing read-only commands to the random master or slave node
+	ReadOnlyRouting string `json:"read_only_routing" default:"off" options:"off|latency|random"` // *
+
+	// > @3@4@5@6
+	// >
+	// > Defines redis pool size. It's allow to manage the number of connections to redis server.
+	PoolSize int `json:"pool_size" default:"3"` // *
 
 	// > @3@4@5@6
 	// >
@@ -248,6 +276,58 @@ type RedisBackendConfig struct {
 	// > ```
 	// >> If `limiter_value_field` and `limiter_distribution_field` not set, distribution will not be stored.
 	LimiterDistributionField string `json:"limiter_distribution_field" default:""` // *
+
+	// > @3@4@5@6
+	// >
+	// > The filename to store current log limits. Limits are loaded only on initialization
+	// > > It's a `json` file. You can modify it manually. But the limit from the file will disappear if redis is available and it has a different value for this limit
+	// >
+	// > > ⚠ **Experimental feature**
+	LimitsFile string `json:"limits_file" default:""` // *
+
+	// > @3@4@5@6
+	// >
+	// > Defines the interval between each saving of log limits in file
+	LimitsSaveInterval  cfg.Duration `json:"limits_save_interval" parse:"duration" default:"3s"` // *
+	LimitsSaveInterval_ time.Duration
+}
+
+func (c *RedisBackendConfig) toOptions() *xredis.Options {
+	const endpointSeparator = ","
+
+	opts := &xredis.Options{
+		ID: "throttle",
+
+		Addrs:    strings.Split(c.Endpoint, endpointSeparator),
+		Password: c.Password,
+
+		ReadTimeout:  c.Timeout_,
+		WriteTimeout: c.Timeout_,
+
+		MaxRetries:      c.MaxRetries,
+		MinRetryBackoff: c.MinRetryBackoff_,
+		MaxRetryBackoff: c.MaxRetryBackoff_,
+
+		PoolSize: c.PoolSize,
+	}
+
+	switch c.ClientType {
+	case redisClientTypeRing:
+		opts.ClientType = xredis.ClientTypeRing
+	case redisClientTypeCluster:
+		opts.ClientType = xredis.ClientTypeCluster
+	default:
+		opts.ClientType = xredis.ClientTypeBase
+	}
+
+	switch c.ReadOnlyRouting {
+	case redisReadOnlyRoutingLatency:
+		opts.RouteByLatency = true
+	case redisReadOnlyRoutingRandom:
+		opts.RouteRandomly = true
+	}
+
+	return opts
 }
 
 type RuleConfig struct {
@@ -317,22 +397,24 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	limitersMu.Lock()
 	// init limitersMap only once per pipeline
 	if _, has := limiters[p.pipeline]; !has {
-		var redisOpts *redis.Options
+		var redisOpts *xredis.Options
 		if p.config.LimiterBackend == redisBackend {
 			if p.config.RedisBackendCfg.WorkerCount < 1 {
 				p.logger.Fatalf("workers_count must be > 0, passed: %d", p.config.RedisBackendCfg.WorkerCount)
 			}
 
-			redisOpts = &redis.Options{
-				Network:         "tcp",
-				Addr:            p.config.RedisBackendCfg.Endpoint,
-				Password:        p.config.RedisBackendCfg.Password,
-				ReadTimeout:     p.config.RedisBackendCfg.Timeout_,
-				WriteTimeout:    p.config.RedisBackendCfg.Timeout_,
-				MaxRetries:      p.config.RedisBackendCfg.MaxRetries,
-				MinRetryBackoff: p.config.RedisBackendCfg.MinRetryBackoff_,
-				MaxRetryBackoff: p.config.RedisBackendCfg.MaxRetryBackoff_,
+			limitFilePath := filepath.Clean(p.config.RedisBackendCfg.LimitsFile)
+			if pipelineName, alreadyUsed := limitFiles[limitFilePath]; alreadyUsed && p.config.RedisBackendCfg.LimitsFile != "" {
+				p.logger.Fatalf(
+					"limits file %s is already used in pipeline %s",
+					p.config.RedisBackendCfg.LimitsFile,
+					pipelineName,
+				)
+			} else {
+				limitFiles[limitFilePath] = params.PipelineName
 			}
+
+			redisOpts = p.config.RedisBackendCfg.toOptions()
 		}
 		lmCfg := limitersMapConfig{
 			ctx:                p.ctx,
@@ -348,12 +430,22 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 				bucketsCount:             p.config.BucketsCount,
 				limiterValueField:        p.config.RedisBackendCfg.LimiterValueField,
 				limiterDistributionField: p.config.RedisBackendCfg.LimiterDistributionField,
+				limitsFile:               p.config.RedisBackendCfg.LimitsFile,
 			},
 			mapSizeMetric:     p.limitersMapSizeMetric,
 			limitDistrMetrics: p.limitDistrMetrics,
 		}
 		limiters[p.pipeline] = newLimitersMap(lmCfg, redisOpts)
 		if p.config.LimiterBackend == redisBackend {
+			if lmCfg.limiterCfg.limitsFile != "" {
+				err := limiters[p.pipeline].loadLimits()
+				if err != nil {
+					p.logger.Fatalf("can't load limits: %s", err.Error())
+				}
+
+				go limiters[p.pipeline].saveLimitsCyclic(p.ctx, p.config.RedisBackendCfg.LimitsSaveInterval_)
+			}
+
 			// run sync only once per pipeline
 			go limiters[p.pipeline].runSync(p.ctx,
 				p.config.RedisBackendCfg.WorkerCount,
@@ -392,21 +484,24 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl, limitDistrMetricsLabels []stri
 		"Size of internal map of throttle limiters",
 	)
 
-	labels := []string{"distribution_value"}
+	labels := make([]string, 0, len(limitDistrMetricsLabels)+1)
+	labels = append(labels, "distribution_value")
 	labels = append(labels, limitDistrMetricsLabels...)
 	p.limitDistrMetrics = &limitDistributionMetrics{
 		CustomLabels: limitDistrMetricsLabels,
-		EventsCount: metric.NewHeldCounterVec(ctl.RegisterCounterVec(
+		EventsCount: ctl.RegisterCounterVec(
 			"throttle_distributed_events_count_total",
 			"total count of events that have been throttled using limit distribution",
 			labels...,
-		)),
-		EventsSize: metric.NewHeldCounterVec(ctl.RegisterCounterVec(
+		),
+		EventsSize: ctl.RegisterCounterVec(
 			"throttle_distributed_events_size_total",
 			"total size of events that have been throttled using limit distribution",
 			labels...,
-		)),
+		),
 	}
+	ctl.AddToHolder(p.limitDistrMetrics.EventsCount)
+	ctl.AddToHolder(p.limitDistrMetrics.EventsSize)
 }
 
 // Stop ends plugin activity.

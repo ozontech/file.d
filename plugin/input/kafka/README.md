@@ -66,7 +66,7 @@ Optimal value: number of topics * number of partitions of topic
 
 <br>
 
-**`max_concurrent_fetches`** *`int`* *`default=0`* 
+**`max_concurrent_fetches`** *`int`* *`default=-1`* 
 
 MaxConcurrentFetches sets the maximum number of fetch requests to allow in
 flight or buffered at once, overriding the unbounded (i.e. number of
@@ -140,7 +140,7 @@ If set, the plugin will use SASL authentications mechanism.
 
 <br>
 
-**`sasl_mechanism`** *`string`* *`default=SCRAM-SHA-512`* *`options=PLAIN|SCRAM-SHA-256|SCRAM-SHA-512|AWS_MSK_IAM`* 
+**`sasl_mechanism`** *`string`* *`default=SCRAM-SHA-512`* *`options=PLAIN|SCRAM-SHA-256|SCRAM-SHA-512|AWS_MSK_IAM|OAUTHBEARER`* 
 
 SASL mechanism to use.
 
@@ -155,6 +155,30 @@ SASL username.
 **`sasl_password`** *`string`* *`default=password`* 
 
 SASL password.
+
+<br>
+
+**`sasl_oauth`** *`cfg.KafkaClientOAuthConfig`* 
+
+SASL OAUTHBEARER config. It works only if `sasl_mechanism:"OAUTHBEARER"`.
+> There are 2 options - a static token or a dynamically updated.
+
+`OAuthConfig` params:
+* **`token`** *`string`* - static token
+
+* **`client_id`** *`string`* - client ID
+* **`client_secret`** *`string`* - client secret
+* **`token_url`** *`string`* - resource server's token endpoint URL
+* **`scopes`** *`[]string`* - optional requested permissions
+* **`auth_style`** *`string`* *`default=params`* *`options=params|header`* - specifies how the endpoint wants the client ID & client secret sent
+
+* **`tls`** *`TLSConfig`* - tls config
+
+`TLSConfig` params:
+* **`ca_cert`** *`string`* - path or content of a PEM-encoded CA file
+* **`client_cert`** *`string`* - path or content of a PEM-encoded client certificate file
+* **`client_key`** *`string`* - path or content of a PEM-encoded client key file
+* **`insecure`** *`bool`* - if set, the token issuer will skip SSL/TLS verification
 
 <br>
 
@@ -206,4 +230,8 @@ Example: ```topic: '{{ .topic }}'```
 **`partition`**
 
 **`offset`**
+
+**`timestamp`**  *`time.Time`*
+
+Record timestamp. In templates you can use `time.Time` methods, e.g. `{{ .timestamp.Unix }}` or `{{ .timestamp.Format "2006-01-02T15:04:05Z07:00" }}`.
 <br>*Generated using [__insane-doc__](https://github.com/vitkovskii/insane-doc)*

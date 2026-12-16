@@ -3,6 +3,7 @@ package join_template
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,7 +12,6 @@ import (
 	"github.com/ozontech/file.d/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/atomic"
 )
 
 func TestSimpleJoin(t *testing.T) {
@@ -28,7 +28,7 @@ func TestSimpleJoin(t *testing.T) {
 			template:   "go_panic",
 			content:    sample.Panics,
 			iterations: 100,
-			expEvents:  17 * 100,
+			expEvents:  18 * 100,
 		},
 		{
 			name:       "should_ok_for_cs_exception",
@@ -49,17 +49,16 @@ func TestSimpleJoin(t *testing.T) {
 			templates:  []string{"go_panic", "cs_exception", "go_data_race"},
 			content:    sample.Panics + sample.SharpException + sample.GoDataRace,
 			iterations: 100,
-			expEvents:  (17 + 3 + 3*3) * 100,
+			expEvents:  (18 + 3 + 3*3) * 100,
 		},
 	}
 
 	for _, tt := range cases {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			format := `{"log":"%s\n"}`
 			content := strings.ReplaceAll(tt.content, "# ===next===\n", "")
 			lines := make([]string, 0)
-			for _, line := range strings.Split(content, "\n") {
+			for line := range strings.SplitSeq(content, "\n") {
 				if line == "" {
 					continue
 				}
@@ -85,13 +84,13 @@ func TestSimpleJoin(t *testing.T) {
 
 			inEvents := atomic.Int32{}
 			input.SetInFn(func() {
-				inEvents.Inc()
+				inEvents.Add(1)
 			})
 
 			outEvents := atomic.Int32{}
 			lastID := atomic.Uint64{}
 			output.SetOutFn(func(e *pipeline.Event) {
-				outEvents.Inc()
+				outEvents.Add(1)
 				id := lastID.Swap(e.SeqID)
 				require.False(t, id != 0 && id >= e.SeqID)
 			})
@@ -144,7 +143,7 @@ func TestJoinAfterNilNode(t *testing.T) {
 			formatNilNode := `{"notlog":"%s\n"}`
 			content := strings.ReplaceAll(tt.content, "# ===next===\n", "")
 			lines := make([]string, 0)
-			for _, line := range strings.Split(content, "\n") {
+			for line := range strings.SplitSeq(content, "\n") {
 				if line == "" {
 					continue
 				}
@@ -173,13 +172,13 @@ func TestJoinAfterNilNode(t *testing.T) {
 
 			inEvents := atomic.Int32{}
 			input.SetInFn(func() {
-				inEvents.Inc()
+				inEvents.Add(1)
 			})
 
 			outEvents := atomic.Int32{}
 			lastID := atomic.Uint64{}
 			output.SetOutFn(func(e *pipeline.Event) {
-				outEvents.Inc()
+				outEvents.Add(1)
 				id := lastID.Swap(e.SeqID)
 				require.False(t, id != 0 && id >= e.SeqID)
 			})
