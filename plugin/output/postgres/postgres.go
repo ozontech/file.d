@@ -14,13 +14,49 @@ import (
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
-	"github.com/prometheus/client_golang/prometheus"
-	insaneJSON "github.com/vitkovskii/insane-json"
+	insaneJSON "github.com/ozontech/insane-json"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 /*{ introduction
 It sends the event batches to postgres db using pgx.
+
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+}*/
+
+/*{ example
+**Example**
+Postgres output example:
+```yaml
+pipelines:
+  example_pipeline:
+    input:
+      type: file
+      persistence_mode: async
+      watching_dir: ./
+      filename_pattern: input_example.json
+      offsets_file: ./offsets.yaml
+      offsets_op: reset
+	output:
+      type: postgres
+      conn_string: "user=postgres host=localhost port=5432 dbname=postgres sslmode=disable pool_max_conns=10"
+      table: events
+      columns:
+        - name: id
+          type: int
+        - name: name
+          type: string
+      retry: 10
+      retention: 1s
+      retention_exponentially_multiplier: 1.5
+```
+
+input_example.json
+```json
+{"id":1,"name":"name1"}
+{"id":2,"name":"name2"}
+```
 }*/
 
 var (
@@ -63,7 +99,7 @@ type Plugin struct {
 	controller pipeline.OutputPluginController
 	logger     *zap.SugaredLogger
 	config     *Config
-	batcher    *pipeline.Batcher
+	batcher    *pipeline.RetriableBatcher
 	ctx        context.Context
 	cancelFunc context.CancelFunc
 
@@ -72,9 +108,12 @@ type Plugin struct {
 
 	// plugin metrics
 
-	discardedEventMetric  *prometheus.CounterVec
-	duplicatedEventMetric *prometheus.CounterVec
-	writtenEventMetric    *prometheus.CounterVec
+	discardedEventMetric  *metric.Counter
+	duplicatedEventMetric *metric.Counter
+	writtenEventMetric    *metric.Counter
+	insertErrorsMetric    *metric.Counter
+
+	router *pipeline.Router
 }
 
 type ConfigColumn struct {
@@ -120,14 +159,25 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
-	// > Retries of insertion.
-	Retry int `json:"retry" default:"3"` // *
+	// > Retries of insertion. If File.d cannot insert for this number of attempts,
+	// > File.d will fall with non-zero exit code or skip message (see fatal_on_failed_insert).
+	Retry int `json:"retry" default:"10"` // *
+
+	// > @3@4@5@6
+	// >
+	// > After an insert error, fall with a non-zero exit code or not. A configured deadqueue disables fatal exits.
+	FatalOnFailedInsert bool `json:"fatal_on_failed_insert" default:"false"` // *
 
 	// > @3@4@5@6
 	// >
 	// > Retention milliseconds for retry to DB.
 	Retention  cfg.Duration `json:"retention" default:"50ms" parse:"duration"` // *
 	Retention_ time.Duration
+
+	// > @3@4@5@6
+	// >
+	// > Multiplier for exponential increase of retention between retries
+	RetentionExponentMultiplier int `json:"retention_exponentially_multiplier" default:"2"`
 
 	// > @3@4@5@6
 	// >
@@ -180,9 +230,10 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
-	p.discardedEventMetric = ctl.RegisterCounter("output_postgres_event_discarded", "Total pgsql discarded messages")
-	p.duplicatedEventMetric = ctl.RegisterCounter("output_postgres_event_duplicated", "Total pgsql duplicated messages")
-	p.writtenEventMetric = ctl.RegisterCounter("output_postgres_event_written", "Total events written to pgsql")
+	p.discardedEventMetric = ctl.RegisterCounter("output_postgres_event_discarded_total", "Total pgsql discarded messages")
+	p.duplicatedEventMetric = ctl.RegisterCounter("output_postgres_event_duplicated_total", "Total pgsql duplicated messages")
+	p.writtenEventMetric = ctl.RegisterCounter("output_postgres_event_written_total", "Total events written to pgsql")
+	p.insertErrorsMetric = ctl.RegisterCounter("output_postgres_insert_errors_total", "Total pgsql insert errors")
 }
 
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
@@ -193,7 +244,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.registerMetrics(params.MetricCtl)
 
 	if len(p.config.Columns) == 0 {
-		p.logger.Fatal("can't start plugin, no fields in config")
+		p.logger.Fatal("can't start plugin, no columns in config")
 	}
 
 	if p.config.Retry < 1 {
@@ -226,17 +277,48 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	}
 	p.pool = pool
 
-	p.batcher = pipeline.NewBatcher(pipeline.BatcherOptions{
+	batcherOpts := pipeline.BatcherOptions{
 		PipelineName:   params.PipelineName,
 		OutputType:     outPluginType,
-		OutFn:          p.out,
 		Controller:     p.controller,
 		Workers:        p.config.WorkersCount_,
 		BatchSizeCount: p.config.BatchSize_,
 		BatchSizeBytes: p.config.BatchSizeBytes_,
 		FlushTimeout:   p.config.BatchFlushTimeout_,
 		MetricCtl:      params.MetricCtl,
-	})
+	}
+
+	p.router = params.Router
+	backoffOpts := pipeline.BackoffOpts{
+		MinRetention:         p.config.Retention_,
+		Multiplier:           float64(p.config.RetentionExponentMultiplier),
+		AttemptNum:           p.config.Retry,
+		IsDeadQueueAvailable: p.router.IsDeadQueueAvailable(),
+	}
+
+	onError := func(err error, events []*pipeline.Event) {
+		var level zapcore.Level
+		if p.config.FatalOnFailedInsert && !p.router.IsDeadQueueAvailable() {
+			level = zapcore.FatalLevel
+		} else {
+			level = zapcore.ErrorLevel
+		}
+
+		p.logger.Desugar().Log(level, "can't insert to the table", zap.Error(err),
+			zap.Int("retries", p.config.Retry),
+			zap.String("table", p.config.Table))
+
+		for i := range events {
+			p.router.Fail(events[i])
+		}
+	}
+
+	p.batcher = pipeline.NewRetriableBatcher(
+		&batcherOpts,
+		p.out,
+		backoffOpts,
+		onError,
+	)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p.ctx = ctx
@@ -255,7 +337,7 @@ func (p *Plugin) Out(event *pipeline.Event) {
 	p.batcher.Add(event)
 }
 
-func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) {
+func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 	// _ *pipeline.WorkerData - doesn't required in this plugin, we can't parse
 	// events for uniques through bytes.
 	builder := p.queryBuilder.GetInsertBuilder()
@@ -272,7 +354,7 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) {
 			switch {
 			case errors.Is(err, ErrEventDoesntHaveField), errors.Is(err, ErrEventFieldHasWrongType),
 				errors.Is(err, ErrTimestampFromDistantPastOrFuture):
-				p.discardedEventMetric.WithLabelValues().Inc()
+				p.discardedEventMetric.Inc()
 				if p.config.StrictFields || p.config.Strict {
 					p.logger.Fatal(err)
 				}
@@ -286,7 +368,7 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) {
 
 		// passes here only if event valid.
 		if _, ok := uniqueEventsMap[uniqueID]; ok {
-			p.duplicatedEventMetric.WithLabelValues().Inc()
+			p.duplicatedEventMetric.Inc()
 			p.logger.Infof("event duplicated. Fields: %v, values: %v", pgFields, fieldValues)
 		} else {
 			if uniqueID != "" {
@@ -300,7 +382,7 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) {
 
 	// no valid events passed.
 	if !anyValidValue {
-		return
+		return nil
 	}
 
 	query, args, err := builder.ToSql()
@@ -315,22 +397,14 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) {
 		argsSliceInterface[i] = args[i-1]
 	}
 
-	// Insert into pg with retry.
-	for i := p.config.Retry; i > 0; i-- {
-		err = p.try(query, argsSliceInterface)
-		if err != nil {
-			p.logger.Errorf("can't exec query: %s", err.Error())
-			time.Sleep(p.config.Retention_)
-			continue
-		}
-		p.writtenEventMetric.WithLabelValues().Add(float64(len(uniqueEventsMap)))
-		break
-	}
-
+	err = p.try(query, argsSliceInterface)
 	if err != nil {
-		p.pool.Close()
-		p.logger.Fatalf("failed insert into %s. query: %s, args: %v, err: %v", p.config.Table, query, args, err)
+		p.insertErrorsMetric.Inc()
+		p.logger.Errorf("can't exec query: %s", err.Error())
+		return err
 	}
+	p.writtenEventMetric.Add(float64(len(uniqueEventsMap)))
+	return nil
 }
 
 func (p *Plugin) try(query string, argsSliceInterface []any) error {

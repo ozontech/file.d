@@ -1,13 +1,19 @@
 package pipeline_test
 
 import (
-	"reflect"
+	"fmt"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/ozontech/file.d/pipeline"
+	"github.com/ozontech/file.d/pipeline/metadata"
 	"github.com/ozontech/file.d/plugin/input/fake"
+	"github.com/ozontech/file.d/plugin/output/devnull"
+	"github.com/ozontech/file.d/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func getFakeInputInfo() *pipeline.InputPluginInfo {
@@ -25,60 +31,6 @@ func getFakeInputInfo() *pipeline.InputPluginInfo {
 	}
 }
 
-func TestInUnparsableMessages(t *testing.T) {
-	name := "invalid_json"
-	message := []byte("{wHo Is Json: YoU MeAn SoN oF JoHn???")
-	pipelineSettings := &pipeline.Settings{
-		Capacity: 5,
-		Decoder:  "json",
-	}
-	offset := int64(666)
-	sourceID := pipeline.SourceID(3<<16 + int(10))
-
-	t.Run(name, func(t *testing.T) {
-		pipe := pipeline.New("test_pipeline", pipelineSettings, prometheus.NewRegistry())
-
-		pipe.SetInput(getFakeInputInfo())
-
-		seqID := pipe.In(sourceID, "kafka", offset, message, false)
-		require.Equal(t, pipeline.EventSeqIDError, seqID)
-
-		refPipe := reflect.ValueOf(pipe)
-		eventPool := reflect.Indirect(refPipe).FieldByName("eventPool")
-
-		free1slice := reflect.
-			Indirect(
-				reflect.
-					Indirect(eventPool).
-					FieldByName("free1")).
-			Slice(0, pipelineSettings.Capacity)
-		free2slice := reflect.
-			Indirect(
-				reflect.
-					Indirect(eventPool).
-					FieldByName("free2")).
-			Slice(0, pipelineSettings.Capacity)
-
-		for i := 0; i < pipelineSettings.Capacity; i++ {
-			// free1, free2 are []atomic.Bool which underlying v is really uint32
-			// so if v val == uint32(1) event was released.
-			free1idxUint := reflect.
-				Indirect(free1slice.Index(i)).
-				FieldByName("v").
-				FieldByName("v").
-				Uint()
-			require.EqualValues(t, uint32(1), free1idxUint)
-
-			free2idxUint := reflect.
-				Indirect(free2slice.Index(i)).
-				FieldByName("v").
-				FieldByName("v").
-				Uint()
-			require.EqualValues(t, uint32(1), free2idxUint)
-		}
-	})
-}
-
 func TestInInvalidMessages(t *testing.T) {
 	cases := []struct {
 		name             string
@@ -93,6 +45,9 @@ func TestInInvalidMessages(t *testing.T) {
 			pipelineSettings: &pipeline.Settings{
 				Capacity: 5,
 				Decoder:  "json",
+				Metric: &pipeline.MetricSettings{
+					HoldDuration: pipeline.DefaultMetricHoldDuration,
+				},
 			},
 			offset:   int64(666),
 			sourceID: pipeline.SourceID(1<<16 + int(1)),
@@ -104,6 +59,9 @@ func TestInInvalidMessages(t *testing.T) {
 				Capacity:     5,
 				Decoder:      "json",
 				MaxEventSize: 1,
+				Metric: &pipeline.MetricSettings{
+					HoldDuration: pipeline.DefaultMetricHoldDuration,
+				},
 			},
 			offset:   int64(666),
 			sourceID: pipeline.SourceID(2<<16 + int(3)),
@@ -112,12 +70,240 @@ func TestInInvalidMessages(t *testing.T) {
 
 	for _, tCase := range cases {
 		t.Run(tCase.name, func(t *testing.T) {
-			pipe := pipeline.New("test_pipeline", tCase.pipelineSettings, prometheus.NewRegistry())
+			t.Parallel()
+
+			pipe := pipeline.New("test_pipeline", tCase.pipelineSettings, prometheus.NewRegistry(), zap.NewNop())
 
 			pipe.SetInput(getFakeInputInfo())
 
-			seqID := pipe.In(tCase.sourceID, "kafka", tCase.offset, tCase.message, false)
+			seqID := pipe.In(tCase.sourceID, "kafka", test.NewOffset(tCase.offset), tCase.message, false, nil)
 			require.Equal(t, pipeline.EventSeqIDError, seqID)
 		})
+	}
+}
+
+func TestAntispamCRI(t *testing.T) {
+	formatCri := func(flag, data string) []byte {
+		return fmt.Appendf(nil, "2026-06-06T00:00:00.123456789Z stdout %s %s\n", flag, data)
+	}
+
+	type iter struct {
+		sourceID pipeline.SourceID
+		input    []byte
+		banned   bool
+	}
+
+	settings := &pipeline.Settings{
+		Decoder:  "cri",
+		Capacity: 10,
+		Metric: &pipeline.MetricSettings{
+			HoldDuration: pipeline.DefaultMetricHoldDuration,
+		},
+		Antispam: pipeline.AntispamSettings{
+			Threshold:           3,
+			MaintenanceInterval: time.Second,
+		},
+	}
+
+	cases := []struct {
+		name     string
+		settings *pipeline.Settings
+		iters    []iter
+	}{
+		{
+			name:     "only_full",
+			settings: settings,
+			iters: []iter{
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test1"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test2"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test3"),
+					banned:   true,
+				},
+			},
+		},
+		{
+			name:     "only_partial",
+			settings: settings,
+			iters: []iter{
+				{
+					sourceID: 1,
+					input:    formatCri("P", "test1_1"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("P", "test1_2"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("P", "test1_3"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("P", "test1_4"),
+				},
+			},
+		},
+		{
+			name:     "partial_passed",
+			settings: settings,
+			iters: []iter{
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test1"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("P", "test2_1"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("P", "test2_2"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test2_3"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test3"),
+					banned:   true,
+				},
+			},
+		},
+		{
+			name:     "partial_banned",
+			settings: settings,
+			iters: []iter{
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test1"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test2"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("P", "test3_1"),
+					banned:   true,
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test3_2"),
+					banned:   true,
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test4"),
+					banned:   true,
+				},
+			},
+		},
+		{
+			name:     "multi_sources",
+			settings: settings,
+			iters: []iter{
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test1"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test2"),
+				},
+				{
+					sourceID: 2,
+					input:    formatCri("F", "test1"),
+				},
+				{
+					sourceID: 1,
+					input:    formatCri("F", "test3"),
+					banned:   true,
+				},
+				{
+					sourceID: 2,
+					input:    formatCri("P", "test2_1"),
+				},
+				{
+					sourceID: 2,
+					input:    formatCri("P", "test2_2"),
+				},
+				{
+					sourceID: 2,
+					input:    formatCri("F", "test2_3"),
+				},
+				{
+					sourceID: 2,
+					input:    formatCri("P", "test3_1"),
+					banned:   true,
+				},
+				{
+					sourceID: 2,
+					input:    formatCri("F", "test3_2"),
+					banned:   true,
+				},
+			},
+		},
+	}
+
+	for i, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			pipe := pipeline.New(fmt.Sprintf("test_pipeline%d", i), tt.settings, prometheus.NewRegistry(), zap.NewNop())
+			pipe.DisableStreams()
+
+			for j, iter := range tt.iters {
+				seqID := pipe.In(iter.sourceID, strconv.Itoa(int(iter.sourceID)), test.NewOffset(int64(j)+1), iter.input, false, nil)
+				require.Equal(t, iter.banned, seqID == pipeline.EventSeqIDError)
+			}
+		})
+	}
+}
+
+func BenchmarkMetaTemplater(b *testing.B) {
+	pipelineSettings := &pipeline.Settings{
+		Capacity: b.N,
+		Decoder:  "cri",
+		Metric: &pipeline.MetricSettings{
+			HoldDuration: pipeline.DefaultMetricHoldDuration,
+		},
+	}
+
+	pipe := pipeline.New("test_pipeline", pipelineSettings, prometheus.NewRegistry(), zap.NewNop())
+	pipe.SetInput(getFakeInputInfo())
+	plugin, config := devnull.Factory()
+	outputPlugin := plugin.(*devnull.Plugin)
+
+	pipe.SetOutput(&pipeline.OutputPluginInfo{
+		PluginStaticInfo: &pipeline.PluginStaticInfo{
+			Config: config,
+		},
+		PluginRuntimeInfo: &pipeline.PluginRuntimeInfo{
+			Plugin: outputPlugin,
+		},
+	})
+
+	for i := range b.N {
+		rest := i % 100
+		pipe.In(
+			pipeline.SourceID(1<<16+rest),
+			fmt.Sprintf(
+				"/k8s-logs/advanced-logs-checker-1566485760-trtrq-%d_sre-%d_duty-bot-4e0301b633eaa2bfdcafdeba59ba0c72a3815911a6a820bf273534b0f32d98e0%d.log",
+				rest, rest, rest,
+			),
+			test.NewOffset(int64(i)),
+			[]byte("2016-10-06T00:17:09.669794202Z stdout P partial content 1\n"),
+			false,
+			metadata.MetaData{},
+		)
 	}
 }

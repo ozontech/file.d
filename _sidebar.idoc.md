@@ -16,12 +16,16 @@
 @global-contents-table-plugin-input|links-list
   - Action
 @global-contents-table-plugin-action|links-list
-  - Output
+  - [Output](/plugin/output/README.md)
 @global-contents-table-plugin-output|links-list
 
 - **Pipeline**
-  - [Match modes](pipeline/README.md#match-modes)
-  - [Experimental: Do If rules](pipeline/README.md#experimental-do-if-rules)
+  - [About](/pipeline/README.md)
+  - [Settings](/pipeline/README.md#settings)
+  - [Datetime parse formats](/pipeline/README.md#datetime-parse-formats)
+  - [Match modes](/pipeline/README.md#match-modes)
+  - [Experimental: Do If rules](/pipeline/doif/README.md#experimental-do-if-rules)
+  - [Decoder](/decoder/readme.md)
 
 - **Other**
   - [Contributing](/docs/contributing.md)

@@ -1,6 +1,10 @@
 # Journal.d plugin
 Reads `journalctl` output.
 
+### Warning
+
+**Important:** If the `journalctl` process is stopped or killed, the `file.d` application will also be stopped.
+
 ### Config params
 **`offsets_file`** *`string`* *`required`* 
 
@@ -8,7 +12,7 @@ The filename to store offsets of processed messages.
 
 <br>
 
-**`journal_args`** *`[]string`* *`default=-f -a`* 
+**`journal_args`** *`[]string`* *`default=-f`* 
 
 Additional args for `journalctl`.
 Plugin forces "-o json" and "-c *cursor*" or "-n all", otherwise

@@ -4,6 +4,7 @@ import (
 	"math/rand"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ozontech/file.d/cfg"
@@ -13,7 +14,6 @@ import (
 	"github.com/ozontech/file.d/plugin/input/fake"
 	"github.com/ozontech/file.d/plugin/output/devnull"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -40,7 +40,8 @@ func RunCase(testCase *Case, inputInfo *pipeline.InputPluginInfo, eventCount int
 }
 
 func startCasePipeline(act func(pipeline *pipeline.Pipeline), out func(event *pipeline.Event), eventCount int, inputInfo *pipeline.InputPluginInfo, pipelineOpts ...string) *pipeline.Pipeline {
-	x := atomic.NewInt32(int32(eventCount))
+	x := &atomic.Int32{}
+	x.Store(int32(eventCount))
 
 	pipelineOpts = append(pipelineOpts, "passive")
 	p := NewPipeline(nil, pipelineOpts...)
@@ -59,7 +60,7 @@ func startCasePipeline(act func(pipeline *pipeline.Pipeline), out func(event *pi
 	})
 
 	outputPlugin.SetOutFn(func(event *pipeline.Event) {
-		x.Dec()
+		x.Add(-1)
 		if out != nil {
 			out(event)
 		}
@@ -102,6 +103,7 @@ func NewPipeline(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...str
 	mock := Opts(pipelineOpts).Has("mock")
 	passive := Opts(pipelineOpts).Has("passive")
 	name := Opts(pipelineOpts).Has("name")
+	lowMem := Opts(pipelineOpts).Has("use_pool_low_memory")
 
 	eventTimeout := pipeline.DefaultEventTimeout
 	if Opts(pipelineOpts).Has("short_event_timeout") {
@@ -118,10 +120,21 @@ func NewPipeline(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...str
 		Capacity:            capacity,
 		MaintenanceInterval: time.Second * 5,
 		EventTimeout:        eventTimeout,
-		AntispamThreshold:   0,
-		AvgEventSize:        2048,
-		StreamField:         "stream",
-		Decoder:             "json",
+		Antispam: pipeline.AntispamSettings{
+			Threshold: pipeline.DefaultAntispamThreshold,
+		},
+		AvgEventSize:  2048,
+		MetaCacheSize: 32,
+		StreamField:   "stream",
+		Decoder:       "json",
+		Metric: &pipeline.MetricSettings{
+			HoldDuration:        pipeline.DefaultMetricHoldDuration,
+			MaxLabelValueLength: pipeline.DefaultMetricMaxLabelValueLength,
+		},
+	}
+
+	if lowMem {
+		settings.Pool = pipeline.PoolTypeLowMem
 	}
 
 	pName := "test_pipeline"
@@ -129,7 +142,7 @@ func NewPipeline(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...str
 		pName += strconv.Itoa(rand.Int())
 	}
 
-	p := pipeline.New(pName, settings, prometheus.NewRegistry())
+	p := pipeline.New(pName, settings, prometheus.NewRegistry(), zap.NewNop())
 	if !parallel {
 		p.DisableParallelism()
 	}
@@ -203,6 +216,7 @@ func NewEmptyOutputPluginParams() *pipeline.OutputPluginParams {
 	return &pipeline.OutputPluginParams{
 		PluginDefaultParams: newDefaultParams(),
 		Logger:              newLogger().Named("output"),
+		Router:              pipeline.NewRouter(),
 	}
 }
 
@@ -227,15 +241,24 @@ func newDefaultParams() pipeline.PluginDefaultParams {
 	return pipeline.PluginDefaultParams{
 		PipelineName:     "test_pipeline",
 		PipelineSettings: &pipeline.Settings{},
-		MetricCtl:        metric.New("test", prometheus.NewRegistry()),
+		MetricCtl:        metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0),
 	}
 }
 
 func NewConfig(config any, params map[string]int) any {
-	err := cfg.Parse(config, params)
+	err := cfg.SetDefaultValues(config)
+	if err != nil {
+		logger.Panicf("cannot set defaults for config: %s", err.Error())
+	}
+
+	err = cfg.Parse(config, params)
 	if err != nil {
 		logger.Panicf("wrong config: %s", err.Error())
 	}
 
 	return config
+}
+
+func NewOffset(current int64) pipeline.Offsets {
+	return pipeline.NewOffsets(current, nil)
 }

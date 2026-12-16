@@ -6,14 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/ozontech/file.d/logger"
+	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
-	"github.com/prometheus/client_golang/prometheus"
+	"github.com/ozontech/file.d/xtime"
 	"github.com/rjeczalik/notify"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
@@ -54,22 +55,25 @@ type jobProvider struct {
 	logger           *zap.SugaredLogger
 
 	// provider metrics
-
-	possibleOffsetCorruptionMetric *prometheus.CounterVec
-	errorOpenFileMetric            *prometheus.CounterVec
+	possibleOffsetCorruptionMetric *metric.Counter
+	errorOpenFileMetric            *metric.Counter
+	numberOfCurrentJobsMetric      *metric.Gauge
 }
 
 type Job struct {
-	file      *os.File
-	inode     inodeID
-	sourceID  pipeline.SourceID // some value to distinguish jobs with same inode
-	filename  string
-	symlink   string
-	curOffset int64  // offset to not call Seek() everytime
-	tail      []byte // some data of a new line read by worker, to not seek backwards to read from line start
+	file         *os.File
+	mimeType     string
+	isCompressed bool
+	inode        inodeID
+	sourceID     pipeline.SourceID // some value to distinguish jobs with same inode
+	filename     string
+	symlink      string
+	curOffset    int64  // offset to not call Seek() everytime
+	tail         []byte // some data of a new line read by worker, to not seek backwards to read from line start
 
 	ignoreEventsLE uint64 // events with seq id less or equal than this should be ignored in terms offset commitment
 	lastEventSeq   uint64
+	eofReadInfo    eofInfo // timestamp of last EOF event
 
 	isVirgin   bool // it should be set to false if job hits isDone=true at the first time
 	isDone     bool
@@ -78,19 +82,58 @@ type Job struct {
 	// offsets is a sliceMap of streamName to offset.
 	// Unlike map[string]int, sliceMap can work with mutable strings when using unsafe conversion from []byte.
 	// Also it is likely not slower than map implementation for 1-2 streams case.
-	offsets sliceMap
+	offsets pipeline.SliceMap
 
 	mu *sync.Mutex
 }
 
-func (j *Job) seek(offset int64, whence int, hint string) int64 {
-	n, err := j.file.Seek(offset, whence)
-	if err != nil {
-		logger.Infof("file seek error hint=%s, name=%s, err=%s", hint, j.filename, err.Error())
+func (j *Job) seek(offset int64, whence int, hint string) (n int64) {
+	var err error
+	if !j.isCompressed {
+		n, err = j.file.Seek(offset, whence)
+		if err != nil {
+			logger.Infof("file seek error hint=%s, name=%s, err=%s", hint, j.filename, err.Error())
+		}
+	} else {
+		n = 0
 	}
 	j.curOffset = n
 
 	return n
+}
+
+// eofInfo tracks end-of-file state for read operations.
+// Used to determine when files can be safely removed after processing.
+type eofInfo struct {
+	timestamp atomic.Int64
+	offset    atomic.Int64
+}
+
+func (e *eofInfo) setTimestamp(t time.Time) {
+	e.timestamp.Store(t.UnixNano())
+}
+
+func (e *eofInfo) getTimestamp() time.Time {
+	nanos := e.timestamp.Load()
+	return time.Unix(0, nanos)
+}
+
+// setUnixNanoTimestamp sets timestamp in seconds
+func (e *eofInfo) setUnixNanoTimestamp(nanos int64) {
+	e.timestamp.Store(nanos)
+}
+
+// getUnixNanoTimestamp returns timestamp in seconds
+func (e *eofInfo) getUnixNanoTimestamp() int64 {
+	return e.timestamp.Load()
+}
+
+func (e *eofInfo) setOffset(offset int64) {
+	e.offset.Store(offset)
+}
+
+func (e *eofInfo) getOffset() int64 {
+	return e.offset.Load()
 }
 
 type inodeID uint64
@@ -100,13 +143,32 @@ type symlinkInfo struct {
 	inode    inodeID
 }
 
-func NewJobProvider(config *Config, possibleOffsetCorruptionMetric, errorOpenFileMetric *prometheus.CounterVec, sugLogger *zap.SugaredLogger) *jobProvider {
+type metricCollection struct {
+	possibleOffsetCorruptionMetric *metric.Counter
+	errorOpenFileMetric            *metric.Counter
+	notifyChannelLengthMetric      *metric.Gauge
+	numberOfCurrentJobsMetric      *metric.Gauge
+}
+
+func newMetricCollection(
+	possibleOffsetCorruptionMetric, errorOpenFileMetric *metric.Counter,
+	notifyChannelLengthMetric *metric.Gauge, numberOfCurrentJobsMetric *metric.Gauge,
+) *metricCollection {
+	return &metricCollection{
+		possibleOffsetCorruptionMetric: possibleOffsetCorruptionMetric,
+		errorOpenFileMetric:            errorOpenFileMetric,
+		notifyChannelLengthMetric:      notifyChannelLengthMetric,
+		numberOfCurrentJobsMetric:      numberOfCurrentJobsMetric,
+	}
+}
+
+func NewJobProvider(config *Config, metrics *metricCollection, sugLogger *zap.SugaredLogger) *jobProvider {
 	jp := &jobProvider{
 		config:   config,
 		offsetDB: newOffsetDB(config.OffsetsFile, config.OffsetsFileTmp),
 
 		jobs:     make(map[pipeline.SourceID]*Job, config.MaxFiles),
-		jobsDone: atomic.NewInt32(0),
+		jobsDone: &atomic.Int32{},
 		jobsMu:   &sync.RWMutex{},
 		jobsChan: make(chan *Job, config.MaxFiles),
 		jobsLog:  make([]string, 0, 16),
@@ -121,20 +183,63 @@ func NewJobProvider(config *Config, possibleOffsetCorruptionMetric, errorOpenFil
 		stopMaintenanceCh: make(chan bool, 1), // non-zero channel cause we don't wanna wait goroutine to stop
 
 		logger:                         sugLogger,
-		possibleOffsetCorruptionMetric: possibleOffsetCorruptionMetric,
-		errorOpenFileMetric:            errorOpenFileMetric,
+		possibleOffsetCorruptionMetric: metrics.possibleOffsetCorruptionMetric,
+		errorOpenFileMetric:            metrics.errorOpenFileMetric,
+		numberOfCurrentJobsMetric:      metrics.numberOfCurrentJobsMetric,
 	}
+
+	currentDir, err := os.Getwd()
+	if err != nil {
+		jp.logger.Errorf("cannot get current dir: %s", err.Error())
+		return nil
+	}
+
+	if len(config.Paths.Include) == 0 {
+		watchDir := config.WatchingDir
+		if !filepath.IsAbs(watchDir) {
+			if watchDir == "*" {
+				watchDir = filepath.Join(currentDir, "")
+			} else {
+				watchDir = filepath.Join(currentDir, watchDir)
+			}
+		}
+
+		if config.DirPattern == "*" {
+			config.Paths.Include = append(
+				config.Paths.Include,
+				filepath.Join(watchDir, "**", config.FilenamePattern),
+			)
+		} else {
+			config.Paths.Include = append(
+				config.Paths.Include,
+				filepath.Join(watchDir, config.DirPattern, config.FilenamePattern),
+			)
+		}
+	}
+
+	config.Paths.Include = jp.resolvePathsToAbs(config.Paths.Include, currentDir)
+	config.Paths.Exclude = jp.resolvePathsToAbs(config.Paths.Exclude, currentDir)
 
 	jp.watcher = NewWatcher(
 		config.WatchingDir,
-		config.FilenamePattern,
-		config.DirPattern,
+		config.Paths,
 		jp.processNotification,
 		config.ShouldWatchChanges,
+		metrics.notifyChannelLengthMetric,
 		sugLogger,
 	)
 
 	return jp
+}
+
+func (jp *jobProvider) resolvePathsToAbs(paths []string, currentDir string) []string {
+	for i, pattern := range paths {
+		if filepath.IsAbs(pattern) {
+			continue
+		}
+		paths[i] = filepath.Join(currentDir, pattern)
+	}
+	return paths
 }
 
 func (jp *jobProvider) start() {
@@ -190,28 +295,28 @@ func (jp *jobProvider) commit(event *pipeline.Event) {
 		return
 	}
 
-	value, has := job.offsets.get(streamName)
+	value, has := job.offsets.Get(streamName)
 	if value >= event.Offset {
 		defer job.mu.Unlock()
 		jp.logger.Panicf("offset corruption: committing=%d, current=%d, event id=%d, source=%d:%s", event.Offset, value, event.SeqID, event.SourceID, event.SourceName)
 	}
 
 	if value == 0 && event.Offset >= 16*1024*1024 {
-		jp.possibleOffsetCorruptionMetric.WithLabelValues().Inc()
+		jp.possibleOffsetCorruptionMetric.Inc()
 		jp.logger.Errorf("it maybe an offset corruption: committing=%d, current=%d, event id=%d, source=%d:%s", event.Offset, value, event.SeqID, event.SourceID, event.SourceName)
 	}
 
 	// streamName isn't actually a string, but unsafe []byte, so copy it when adding to the sliceMap
 	if has {
-		job.offsets.set(streamName, event.Offset)
+		job.offsets.Set(streamName, event.Offset)
 	} else {
 		streamNameCopy := pipeline.StreamName(event.StreamNameBytes())
-		job.offsets.set(streamNameCopy, event.Offset)
+		job.offsets.Set(streamNameCopy, event.Offset)
 	}
 
 	job.mu.Unlock()
 
-	jp.offsetsCommitted.Inc()
+	jp.offsetsCommitted.Add(1)
 	if jp.config.PersistenceMode_ == persistenceModeSync {
 		jp.offsetDB.save(jp.jobs, jp.jobsMu)
 	}
@@ -241,13 +346,19 @@ func (jp *jobProvider) addSymlink(inode inodeID, filename string) {
 }
 
 func (jp *jobProvider) refreshSymlink(symlink string, inode inodeID, isWrite bool) {
-	filename, err := filepath.EvalSymlinks(symlink)
-	if err != nil {
-		jp.logger.Warnf("symlink have been removed %s", symlink)
+	if _, err := os.Lstat(symlink); err != nil {
+		jp.logger.Warnf("symlink has been removed %s: %s", symlink, err.Error())
 
 		jp.symlinksMu.Lock()
 		delete(jp.symlinks, inode)
 		jp.symlinksMu.Unlock()
+		return
+	}
+
+	filename, err := os.Readlink(symlink)
+	if err != nil {
+		jp.logger.Warnf("symlink %s is broken: %s", symlink, err.Error())
+		// for example, in the case of rotating the k8s pod logs symlink will be fixed soon
 		return
 	}
 
@@ -284,7 +395,7 @@ func (jp *jobProvider) refreshFile(stat os.FileInfo, filename string, symlink st
 	file, err := os.Open(filename)
 	if err != nil {
 		jp.logger.Warnf("file was already moved from creation place %s: %s", filename, err.Error())
-		jp.errorOpenFileMetric.WithLabelValues().Inc()
+		jp.errorOpenFileMetric.Inc()
 		return
 	}
 
@@ -297,6 +408,10 @@ func (jp *jobProvider) checkFileWasTruncated(job *Job, size int64) {
 	if lastOffset > size {
 		jp.truncateJob(job)
 	}
+}
+
+func isCompressed(mimeType string) bool {
+	return mimeType == "application/x-lz4"
 }
 
 func (jp *jobProvider) addJob(file *os.File, stat os.FileInfo, filename string, symlink string) {
@@ -315,21 +430,27 @@ func (jp *jobProvider) addJob(file *os.File, stat os.FileInfo, filename string, 
 	}
 
 	inode := getInode(stat)
+	mimeType := getMimeType(filename)
+
 	job := &Job{
-		file:     file,
-		inode:    inode,
-		filename: filename,
-		symlink:  symlink,
-		sourceID: sourceID,
+		file:         file,
+		isCompressed: isCompressed(mimeType),
+		mimeType:     mimeType,
+		inode:        inode,
+		filename:     filename,
+		symlink:      symlink,
+		sourceID:     sourceID,
 
 		isVirgin:   true,
 		isDone:     true,
-		shouldSkip: *atomic.NewBool(false),
+		shouldSkip: atomic.Bool{},
 
 		offsets: nil,
 
 		mu: &sync.Mutex{},
 	}
+
+	jp.initEofInfo(job)
 
 	// set curOffset
 	job.seek(0, io.SeekCurrent, "add job")
@@ -341,11 +462,18 @@ func (jp *jobProvider) addJob(file *os.File, stat os.FileInfo, filename string, 
 		jp.initJobOffset(jp.config.OffsetsOp_, job)
 	}
 	jp.jobs[sourceID] = job
-	if len(jp.jobs) > jp.config.MaxFiles {
-		jp.logger.Fatalf("max_files reached for input plugin, consider increase this parameter")
+
+	jobsLen := len(jp.jobs)
+	jp.numberOfCurrentJobsMetric.Set(float64(jobsLen))
+
+	if jobsLen > jp.config.MaxFiles {
+		jp.logger.Fatalf(
+			"limit max_files=%d is reached for input plugin, consider increase this parameter",
+			jp.config.MaxFiles,
+		)
 	}
 	jp.jobsLog = append(jp.jobsLog, filename)
-	jp.jobsDone.Inc()
+	jp.jobsDone.Add(1)
 
 	if symlink != "" {
 		jp.logger.Infof("job added for a file %d:%s, symlink=%s", sourceID, filename, symlink)
@@ -398,7 +526,7 @@ func (jp *jobProvider) initJobOffset(operation offsetsOp, job *Job) {
 			return
 		}
 
-		job.offsets = sliceFromMap(offsets.streams)
+		job.offsets = pipeline.SliceFromMap(offsets.streams)
 		// find min Offset to start read from it
 		minOffset := int64(math.MaxInt64)
 		for _, offset := range offsets.streams {
@@ -410,6 +538,23 @@ func (jp *jobProvider) initJobOffset(operation offsetsOp, job *Job) {
 	default:
 		jp.logger.Panicf("unknown offsets op: %d", jp.config.OffsetsOp_)
 	}
+}
+
+func (jp *jobProvider) initEofInfo(job *Job) {
+	offsets, has := jp.loadedOffsets[job.sourceID]
+	if !has {
+		return
+	}
+
+	job.eofReadInfo.setUnixNanoTimestamp(offsets.lastReadTimestamp)
+
+	minOffset := int64(math.MaxInt64)
+	for _, offset := range offsets.streams {
+		if offset < minOffset {
+			minOffset = offset
+		}
+	}
+	job.eofReadInfo.setOffset(minOffset)
 }
 
 // tryResumeJob job should be already locked and it'll be unlocked.
@@ -424,7 +569,7 @@ func (jp *jobProvider) tryResumeJobAndUnlock(job *Job, filename string) {
 	job.filename = filename
 	job.isDone = false
 
-	if jp.jobsDone.Dec() < 0 {
+	if jp.jobsDone.Add(-1) < 0 {
 		jp.logger.Panicf("done jobs counter is less than zero")
 	}
 
@@ -445,8 +590,12 @@ func (jp *jobProvider) doneJob(job *Job) {
 	job.isVirgin = false
 
 	jp.jobsMu.Lock()
-	v := int(jp.jobsDone.Inc())
-	if v > len(jp.jobs) {
+	v := int(jp.jobsDone.Add(1))
+
+	jobsLen := len(jp.jobs)
+	jp.numberOfCurrentJobsMetric.Set(float64(jobsLen))
+
+	if v > jobsLen {
 		jp.logger.Panicf("done jobs counter is more than job count")
 	}
 	jp.jobsMu.Unlock()
@@ -463,7 +612,7 @@ func (jp *jobProvider) truncateJob(job *Job) {
 	job.seek(0, io.SeekStart, "truncation")
 
 	for _, strOff := range job.offsets {
-		job.offsets.set(strOff.stream, 0)
+		job.offsets.Set(strOff.Stream, 0)
 	}
 
 	jp.logger.Infof("job %d:%s was truncated, reading will start over, events with id less than %d will be ignored", job.sourceID, job.filename, job.ignoreEventsLE)
@@ -605,7 +754,7 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 
 	offset := job.seek(0, io.SeekCurrent, "maintenance")
 
-	if stat.Size() != offset {
+	if stat.Size() != offset && !job.isCompressed {
 		jp.tryResumeJobAndUnlock(job, filename)
 
 		return maintenanceResultResumed
@@ -651,6 +800,19 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 		return maintenanceResultDeleted
 	}
 
+	if jp.config.RemoveAfter_ > 0 && xtime.GetInaccurateTime().Sub(job.eofReadInfo.getTimestamp()) > jp.config.RemoveAfter_ {
+		err = file.Close()
+		if err != nil {
+			jp.logger.Errorf("cannot close file %s: ", err)
+		}
+		jp.deleteJobAndUnlock(job)
+		err = os.Remove(file.Name())
+		if err != nil {
+			jp.logger.Errorf("cannot remove file %s: ", err)
+		}
+		return maintenanceResultDeleted
+	}
+
 	// seek to saved offset
 	job.file = file
 	job.seek(offset, io.SeekStart, "maintenance")
@@ -671,7 +833,7 @@ func (jp *jobProvider) deleteJobAndUnlock(job *Job) {
 
 	jp.jobsMu.Lock()
 	delete(jp.jobs, sourceID)
-	c := jp.jobsDone.Dec()
+	c := jp.jobsDone.Add(-1)
 	jp.jobsMu.Unlock()
 
 	jp.logger.Infof("job %d:%s deleted", job.sourceID, filename)

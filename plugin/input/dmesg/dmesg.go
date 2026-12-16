@@ -1,18 +1,16 @@
 //go:build linux
-// +build linux
 
 package dmesg
 
 import (
 	"time"
 
-	"github.com/euank/go-kmsg-parser/kmsgparser"
+	"github.com/euank/go-kmsg-parser/v3/kmsgparser"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/offset"
 	"github.com/ozontech/file.d/pipeline"
-	"github.com/prometheus/client_golang/prometheus"
-	insaneJSON "github.com/vitkovskii/insane-json"
+	insaneJSON "github.com/ozontech/insane-json"
 	"go.uber.org/zap"
 )
 
@@ -28,8 +26,7 @@ type Plugin struct {
 	logger     *zap.SugaredLogger
 
 	// plugin metrics
-
-	offsetErrorsMetric *prometheus.CounterVec
+	offsetErrorsMetric *metric.Counter
 }
 
 // ! config-params
@@ -65,8 +62,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 
 	p.state = &state{}
 	if err := offset.LoadYAML(p.config.OffsetsFile, p.state); err != nil {
-		p.offsetErrorsMetric.WithLabelValues().Inc()
-		p.logger.Error("can't load offset file: %s", err.Error())
+		p.offsetErrorsMetric.Inc()
+		p.logger.Errorf("can't load offset file: %s", err.Error())
 	}
 
 	parser, err := kmsgparser.NewParser()
@@ -80,15 +77,24 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
-	p.offsetErrorsMetric = ctl.RegisterCounter("input_dmesg_offset_errors", "Number of errors occurred when saving/loading offset")
+	p.offsetErrorsMetric = ctl.RegisterCounter("input_dmesg_offset_errors_total", "Number of errors occurred when saving/loading offset")
 }
 
 func (p *Plugin) read() {
 	root := insaneJSON.Spawn()
 	defer insaneJSON.Release(root)
 
+	messages := make(chan kmsgparser.Message, 1)
+
+	go func() {
+		err := p.parser.Parse(messages)
+		if err != nil {
+			p.logger.Fatalf("parsing error occurred: %s", err.Error())
+		}
+	}()
+
 	out := make([]byte, 0)
-	for m := range p.parser.Parse() {
+	for m := range messages {
 		ts := m.Timestamp.UnixNano()
 		if ts <= p.state.TS {
 			continue
@@ -112,7 +118,7 @@ func (p *Plugin) read() {
 
 		out = root.Encode(out[:0])
 
-		p.controller.In(0, "dmesg", ts, out, false)
+		p.controller.In(0, "dmesg", pipeline.NewOffsets(ts, nil), out, false, nil)
 	}
 }
 
@@ -126,7 +132,7 @@ func (p *Plugin) Commit(event *pipeline.Event) {
 	p.state.TS = event.Offset
 
 	if err := offset.SaveYAML(p.config.OffsetsFile, p.state); err != nil {
-		p.offsetErrorsMetric.WithLabelValues().Inc()
+		p.offsetErrorsMetric.Inc()
 		p.logger.Errorf("can't save offset file: %s", err.Error())
 	}
 }

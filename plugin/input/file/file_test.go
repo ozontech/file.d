@@ -7,19 +7,20 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/alecthomas/units"
+	"github.com/pierrec/lz4/v4"
 	uuid "github.com/satori/go.uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/atomic"
 
-	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/test"
@@ -86,9 +87,9 @@ func pluginConfig(opts ...string) *Config {
 		PersistenceMode:     "async",
 		OffsetsOp:           op,
 		MaintenanceInterval: "5s",
+		RemoveAfter:         "0",
 	}
-
-	_ = cfg.Parse(config, map[string]int{"gomaxprocs": runtime.GOMAXPROCS(0)})
+	test.NewConfig(config, map[string]int{"gomaxprocs": runtime.GOMAXPROCS(0)})
 
 	return config
 }
@@ -131,6 +132,7 @@ func rotateFile(file string) string {
 func run(testCase *test.Case, eventCount int, opts ...string) {
 	if !test.Opts(opts).Has("dirty") {
 		cleanUp()
+		setupDirs()
 	}
 
 	test.RunCase(testCase, getInputInfo(opts...), eventCount, opts...)
@@ -165,6 +167,16 @@ func createFile(file string) {
 func createTempFile() string {
 	u := uuid.NewV4().String()
 	file, err := os.Create(path.Join(filesDir, u))
+	if err != nil {
+		panic(err.Error())
+	}
+
+	return file.Name()
+}
+
+func createTempLZ4File() string {
+	u := uuid.NewV4().String()
+	file, err := os.Create(path.Join(filesDir, u+".lz4"))
 	if err != nil {
 		panic(err.Error())
 	}
@@ -235,6 +247,27 @@ func addString(file string, str string, isLine bool, doSync bool) {
 			panic(err.Error())
 		}
 	}
+}
+
+func addEventsToLZ4File(file string, events []string) error {
+	outputFile, err := os.Create(file)
+	if err != nil {
+		return err
+	}
+	defer outputFile.Close() // Ensure file descriptor is closed
+
+	lz4Writer := lz4.NewWriter(outputFile)
+	defer lz4Writer.Close() // Ensure LZ4 writer is closed
+
+	// Join events with newlines and write
+	data := strings.Join(events, "\n") + "\n"
+	_, err = lz4Writer.Write([]byte(data))
+	if err != nil {
+		return err
+	}
+
+	// Sync to disk before closing
+	return outputFile.Sync()
 }
 
 func addLines(file string, from int, to int) int {
@@ -364,6 +397,7 @@ func TestWatch(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skip test in short mode")
 	}
+
 	iterations := 4
 	eventsPerIteration := 2
 	finalEvent := 1
@@ -377,7 +411,7 @@ func TestWatch(t *testing.T) {
 			addString(file, content, true, true)
 		},
 		Act: func(p *pipeline.Pipeline) {
-			for x := 0; x < iterations; x++ {
+			for x := range iterations {
 				dir := fmt.Sprintf("dir_%d", x)
 				go func(dir string) {
 					dir = filepath.Join(filepath.Dir(file), dir)
@@ -407,7 +441,7 @@ func TestReadSimple(t *testing.T) {
 
 	run(&test.Case{
 		Prepare: func() {
-			for i := 0; i < eventCount; i++ {
+			for i := range eventCount {
 				events = append(events, fmt.Sprintf(`{"field":"value_%d"}`, i))
 			}
 		},
@@ -431,8 +465,8 @@ func TestReadContinue(t *testing.T) {
 	blockSize := 2000
 	stopAfter := 100
 	processed := 0
-	inputEvents := make([]string, 0)
-	outputEvents := make([]string, 0)
+	inputEvents := make(map[string]bool, blockSize*2)
+	outputEvents := make(map[string]bool, blockSize*2+stopAfter)
 	file := ""
 	size := 0
 
@@ -441,44 +475,90 @@ func TestReadContinue(t *testing.T) {
 		},
 		Act: func(p *pipeline.Pipeline) {
 			file = createTempFile()
-			for x := 0; x < blockSize; x++ {
+			for x := range blockSize {
 				line := fmt.Sprintf(`{"data_1":"line_%d"}`, x)
 				size += len(line) + newLine
-				inputEvents = append(inputEvents, line)
+				inputEvents[line] = true
 				addString(file, line, true, false)
 			}
 		},
 		Assert: func(p *pipeline.Pipeline) {
 			processed = p.GetEventsTotal()
-			for i := 0; i < processed; i++ {
-				outputEvents = append(outputEvents, p.GetEventLogItem(i))
+			for i := range processed {
+				outputEvents[p.GetEventLogItem(i)] = true
 			}
 		},
 	}, stopAfter)
+
+	// restart
+	offsetFiles = make(map[string]string)
 
 	run(&test.Case{
 		Prepare: func() {
 		},
 		Act: func(p *pipeline.Pipeline) {
-			for x := 0; x < blockSize; x++ {
+			for x := range blockSize {
 				line := fmt.Sprintf(`{"data_2":"line_%d"}`, x)
 				size += len(line) + newLine
-				inputEvents = append(inputEvents, line)
+				inputEvents[line] = true
 				addString(file, line, true, false)
 			}
 		},
 		Assert: func(p *pipeline.Pipeline) {
 			for i := 0; i < p.GetEventsTotal(); i++ {
-				outputEvents = append(outputEvents, p.GetEventLogItem(i))
+				outputEvents[p.GetEventLogItem(i)] = true
 			}
 
-			for i := range inputEvents {
-				require.Equalf(t, inputEvents[i], outputEvents[i], "wrong event, all events: %v", inputEvents)
-			}
+			// we compare maps because we can tolerate  dublicates
+			require.Equalf(
+				t, inputEvents, outputEvents,
+				"input events not equal output events (input len=%d, output len=%d)",
+				len(inputEvents), len(outputEvents),
+			)
 
 			assertOffsetsAreEqual(t, genOffsetsContent(file, size), getContent(getConfigByPipeline(p).OffsetsFile))
 		},
 	}, blockSize+blockSize-processed, "dirty")
+}
+
+// TestReadCompressed test if works of compressed file
+func TestReadCompressed(t *testing.T) {
+	eventCount := 5
+	events := make([]string, 0)
+
+	run(&test.Case{
+		Prepare: func() {
+			for i := range eventCount {
+				events = append(events, fmt.Sprintf(`{"field":"value_%d"}`, i))
+			}
+		},
+		Act: func(p *pipeline.Pipeline) {
+			file := createTempLZ4File()
+			addEventsToLZ4File(file, events)
+		},
+		Assert: func(p *pipeline.Pipeline) {
+			assert.Equal(t, eventCount, p.GetEventsTotal(), "wrong event count")
+			for i, s := range events {
+				assert.Equal(t, s, p.GetEventLogItem(i), "wrong event")
+			}
+		},
+	}, eventCount)
+}
+
+// TestReadCompressedEmpty test if works of empty compressed file
+func TestReadCompressedEmpty(t *testing.T) {
+	eventCount := 0
+
+	run(&test.Case{
+		Prepare: func() {
+		},
+		Act: func(p *pipeline.Pipeline) {
+			createTempLZ4File()
+		},
+		Assert: func(p *pipeline.Pipeline) {
+			assert.Equal(t, eventCount, p.GetEventsTotal(), "wrong event count")
+		},
+	}, eventCount)
 }
 
 // TestOffsetsSaveSimple tests if offsets saving works right in the simple case
@@ -491,7 +571,7 @@ func TestOffsetsSaveSimple(t *testing.T) {
 	run(&test.Case{
 		Prepare: func() {
 			s := "1"
-			for i := 0; i < eventCount; i++ {
+			for range eventCount {
 				s += "1"
 				event := fmt.Sprintf(`{"field":"value_%s"}`, s)
 				events = append(events, event)
@@ -587,8 +667,11 @@ func TestReadBufferOverflow(t *testing.T) {
 	iterations := 5
 	linesPerIterations := 2
 
-	config := &Config{}
-	_ = cfg.Parse(config, nil)
+	config := &Config{
+		WatchingDir: "./",
+		OffsetsFile: "offset.yaml",
+	}
+	test.NewConfig(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
 	firstLine := `"`
 	for i := 0; i < config.ReadBufferSize+overhead; i++ {
 		firstLine += "a"
@@ -603,7 +686,7 @@ func TestReadBufferOverflow(t *testing.T) {
 	run(&test.Case{
 		Prepare: func() {
 			file = createTempFile()
-			for i := 0; i < iterations; i++ {
+			for range iterations {
 				addString(file, firstLine+"\n"+secondLine+"\n", false, false)
 			}
 		},
@@ -626,7 +709,7 @@ func TestReadManyCharsRace(t *testing.T) {
 			file = createTempFile()
 
 			addString(file, `"`, false, false)
-			for i := 0; i < charCount; i++ {
+			for range charCount {
 				addString(file, "a", false, false)
 			}
 			addString(file, `"`, true, false)
@@ -667,7 +750,7 @@ func TestReadManyFilesRace(t *testing.T) {
 	files := make([]string, 0, fileCount)
 	run(&test.Case{
 		Prepare: func() {
-			for i := 0; i < fileCount; i++ {
+			for range fileCount {
 				file := createTempFile()
 				oneFileSize = addLines(file, eventCountPerFile, eventCountPerFile*2)
 
@@ -693,7 +776,7 @@ func TestReadLongJSON(t *testing.T) {
 		},
 		Act: func(p *pipeline.Pipeline) {
 			file = createTempFile()
-			for i := 0; i < eventCount; i++ {
+			for range eventCount {
 				addBytes(file, json, false, true)
 			}
 		},
@@ -719,7 +802,7 @@ func TestReadManyFilesParallelRace(t *testing.T) {
 
 	run(&test.Case{
 		Prepare: func() {
-			for f := 0; f < fileCount; f++ {
+			for range fileCount {
 				file := createTempFile()
 				f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, perm)
 				if err != nil {
@@ -732,7 +815,7 @@ func TestReadManyFilesParallelRace(t *testing.T) {
 		Act: func(p *pipeline.Pipeline) {
 			for i := range fds {
 				go func(index int) {
-					for i := 0; i < blockCount; i++ {
+					for range blockCount {
 						addDataFile(fds[index], json)
 					}
 				}(i)
@@ -750,8 +833,11 @@ func TestReadManyCharsParallelRace(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skip test in short mode")
 	}
-	config := &Config{}
-	_ = cfg.Parse(config, nil)
+	config := &Config{
+		WatchingDir: "./",
+		OffsetsFile: "offsets.yaml",
+	}
+	test.NewConfig(config, map[string]int{"gomaxprocs": 1, "capacity": 64})
 
 	overhead := 100
 	s := ""
@@ -769,7 +855,7 @@ func TestReadManyCharsParallelRace(t *testing.T) {
 	eventCount := lineCount * blockCount * fileCount
 	run(&test.Case{
 		Prepare: func() {
-			for f := 0; f < fileCount; f++ {
+			for range fileCount {
 				file := createTempFile()
 				f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, perm)
 				if err != nil {
@@ -782,7 +868,7 @@ func TestReadManyCharsParallelRace(t *testing.T) {
 		Act: func(p *pipeline.Pipeline) {
 			for i := range fds {
 				go func(index int) {
-					for i := 0; i < blockCount; i++ {
+					for range blockCount {
 						addDataFile(fds[index], json1)
 						addDataFile(fds[index], json2)
 					}
@@ -843,11 +929,11 @@ func TestReadStreamRace(t *testing.T) {
 	run(&test.Case{
 		Prepare: func() {
 			content := make([]byte, 0, len(json)*blocksCount)
-			for i := 0; i < blocksCount; i++ {
+			for range blocksCount {
 				content = append(content, json...)
 			}
 
-			for f := 0; f < filesCount; f++ {
+			for range filesCount {
 				file := createTempFile()
 				fileNames = append(fileNames, file)
 				addBytes(file, content, false, false)
@@ -924,6 +1010,8 @@ func TestRotationRenameWhileNotWorking(t *testing.T) {
 		},
 	}, 2)
 
+	// restart
+	offsetFiles = make(map[string]string)
 	newFile := rotateFile(file)
 
 	run(&test.Case{
@@ -961,7 +1049,8 @@ func TestRotationRenameWhileNotWorking(t *testing.T) {
 
 func TestTruncation(t *testing.T) {
 	file := ""
-	x := atomic.NewInt32(3)
+	x := &atomic.Int32{}
+	x.Store(3)
 	run(&test.Case{
 		Prepare: func() {},
 		Act: func(p *pipeline.Pipeline) {
@@ -982,7 +1071,7 @@ func TestTruncation(t *testing.T) {
 		},
 		Out: func(event *pipeline.Event) {
 			logger.Errorf("event=%v", event)
-			x.Dec()
+			x.Add(-1)
 		},
 	}, 5)
 }
@@ -991,6 +1080,8 @@ func TestTruncationSeq(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skip long tests in short mode")
 	}
+	setupDirs()
+	defer cleanUp()
 	p, _, _ := test.NewPipelineMock(nil, "passive")
 	p.SetInput(getInputInfo())
 	p.Start()
@@ -1008,7 +1099,7 @@ func TestTruncationSeq(t *testing.T) {
 
 	wg := &sync.WaitGroup{}
 
-	for k := 0; k < 4; k++ {
+	for range 4 {
 		wg.Add(1)
 		go func() {
 			lwg := &sync.WaitGroup{}
@@ -1041,7 +1132,7 @@ func TestTruncationSeq(t *testing.T) {
 					if size.Load() > int32(truncationSize) {
 						size.Swap(0)
 						_ = file.Truncate(0)
-						if int(truncations.Inc()) > truncationCount {
+						if int(truncations.Add(1)) > truncationCount {
 							break
 						}
 					}
@@ -1113,11 +1204,11 @@ func BenchmarkLightJsonReadPar(b *testing.B) {
 		json := getContent("../../../testdata/json/light.json")
 
 		content := make([]byte, 0, len(json)*lines)
-		for i := 0; i < lines; i++ {
+		for range lines {
 			content = append(content, json...)
 		}
 
-		for f := 0; f < files; f++ {
+		for range files {
 			file := createTempFile()
 			addBytes(file, content, false, false)
 		}
@@ -1128,11 +1219,18 @@ func BenchmarkLightJsonReadPar(b *testing.B) {
 		b.SetBytes(bytes)
 	}
 
+	opts := []string{"passive", "perf"}
+	if useLowMem, _ := strconv.ParseBool(os.Getenv("POOL_LOW_MEMORY")); useLowMem {
+		b.Log("using low memory pool")
+		opts = append(opts, "use_pool_low_memory")
+	}
+
 	b.ReportAllocs()
 	b.StopTimer()
 	b.ResetTimer()
+
 	for n := 0; n < b.N; n++ {
-		p, _, output := test.NewPipelineMock(nil, "passive", "perf")
+		p, _, output := test.NewPipelineMock(nil, opts...)
 
 		offsetsDir = b.TempDir()
 		p.SetInput(getInputInfo())

@@ -1,6 +1,7 @@
 package remove_fields
 
 import (
+	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
@@ -8,11 +9,53 @@ import (
 
 /*{ introduction
 It removes the list of the event fields and keeps others.
+Nested fields supported: list subfield names separated with dot.
+Example:
+```
+fields: ["a.b.c"]
+
+# event before processing
+{
+  "a": {
+    "b": {
+      "c": 100,
+      "d": "some"
+    }
+  }
+}
+
+# event after processing
+{
+  "a": {
+    "b": {
+      "d": "some" # "c" removed
+    }
+  }
+}
+```
+
+If field name contains dots use backslash for escaping.
+Example:
+```
+fields:
+  - exception\.type
+
+# event before processing
+{
+  "message": "Exception occurred",
+  "exception.type": "SomeType"
+}
+
+# event after processing
+{
+  "message": "Exception occurred" # "exception.type" removed
+}
+```
 }*/
 
 type Plugin struct {
-	config    *Config
-	fieldsBuf []string
+	config     *Config
+	fieldPaths [][]string
 }
 
 // ! config-params
@@ -40,20 +83,24 @@ func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams
 	if p.config == nil {
 		logger.Panicf("config is nil for the remove fields plugin")
 	}
+
+	var err error
+	p.fieldPaths, err = cfg.ParseNestedFields(p.config.Fields)
+	if err != nil {
+		logger.Fatalf("can't parse nested fields: %s", err.Error())
+	}
 }
 
 func (p *Plugin) Stop() {
 }
 
 func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
-	p.fieldsBuf = p.fieldsBuf[:0]
-
 	if !event.Root.IsObject() {
 		return pipeline.ActionPass
 	}
 
-	for _, field := range p.config.Fields {
-		event.Root.Dig(field).Suicide()
+	for _, fieldPath := range p.fieldPaths {
+		event.Root.Dig(fieldPath...).Suicide()
 	}
 
 	return pipeline.ActionPass

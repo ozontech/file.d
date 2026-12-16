@@ -105,6 +105,10 @@ type Config struct {
 	// >
 	// > Negate match logic for Continue (lets you implement negative lookahead while joining lines)
 	Negate bool `json:"negate" default:"false"` // *
+
+	// Used for compatibility with join_template plugin
+	FirstCheck func(string) bool
+	NextCheck  func(string) bool
 }
 
 func init() {
@@ -166,7 +170,11 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 
 	firstOK := false
 	if node.IsString() {
-		firstOK = p.config.Start_.MatchString(value)
+		if p.config.FirstCheck == nil {
+			firstOK = p.config.Start_.MatchString(value)
+		} else {
+			firstOK = p.config.FirstCheck(value)
+		}
 	}
 
 	if firstOK {
@@ -181,11 +189,7 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	}
 
 	if p.isJoining {
-		nextOK := p.config.Continue_.MatchString(value)
-		if p.negate {
-			nextOK = !nextOK
-		}
-		if nextOK {
+		if p.isNextOK(value) {
 			if p.maxEventSize == 0 || len(p.buff) < p.maxEventSize {
 				p.buff = append(p.buff, value...)
 			}
@@ -197,4 +201,18 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 		p.flush()
 	}
 	return pipeline.ActionPass
+}
+
+func (p *Plugin) isNextOK(value string) bool {
+	if p.config.NextCheck == nil {
+		result := p.config.Continue_.MatchString(value)
+
+		if p.negate {
+			result = !result
+		}
+
+		return result
+	}
+
+	return p.config.NextCheck(value)
 }

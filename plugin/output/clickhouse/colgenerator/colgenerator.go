@@ -1,3 +1,4 @@
+// nolint:prealloc
 package main
 
 import (
@@ -46,7 +47,7 @@ func main() {
 	}
 	result, err := format.Source(buf.Bytes())
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, buf.String())
+		_, _ = fmt.Fprint(os.Stderr, buf.String())
 		logger.Panic(err)
 	}
 
@@ -67,30 +68,31 @@ func main() {
 }
 
 func clickhouseTypes() []Type {
-	types := []Type{
-		{
+	types := make([]Type, 0, 23)
+	types = append(types,
+		Type{
 			ChTypeName: "Bool",
 			GoName:     "bool",
 			Nullable:   true,
 		},
-		{
+		Type{
 			ChTypeName:     "String",
 			GoName:         "string",
 			Nullable:       true,
 			CustomImpl:     true,
 			LowCardinality: true,
 		},
-		{
+		Type{
 			ChTypeName: "Enum8",
 			GoName:     goTypeEnum,
 			CustomImpl: true,
 		},
-		{
+		Type{
 			ChTypeName: "Enum16",
 			GoName:     goTypeEnum,
 			CustomImpl: true,
 		},
-	}
+	)
 
 	for _, bits := range []int{8, 16, 32, 64} {
 		for _, signed := range []bool{false, true} {
@@ -103,7 +105,7 @@ func clickhouseTypes() []Type {
 			types = append(types, Type{
 				ChTypeName:  protoName,
 				GoName:      goName,
-				Convertable: true,
+				Convertable: bits != 64,
 				Nullable:    true,
 			})
 		}

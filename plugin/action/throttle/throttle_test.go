@@ -3,6 +3,9 @@ package throttle
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"path"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,10 +14,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/ozontech/file.d/cfg"
-	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/test"
+)
+
+const (
+	limitsDir  = ""
+	limitsFile = "throttle_limits.json"
 )
 
 type testConfig struct {
@@ -30,12 +36,29 @@ var formats = []string{
 	`{"time":"%s","k8s_ns":"not_matched","k8s_pod":"pod_3"}`,
 }
 
+func createLimitsFile(data string) string {
+	file, err := os.Create(path.Join(limitsDir, limitsFile))
+	if err != nil {
+		panic(err.Error())
+	}
+
+	_, err = file.WriteString(data)
+	if err != nil {
+		panic(err.Error())
+	}
+
+	return file.Name()
+}
+
 func throttleMapsCleanup() {
 	limitersMu.Lock()
 	for k := range limiters {
 		delete(limiters, k)
 	}
 	limitersMu.Unlock()
+	for k := range limitFiles {
+		delete(limitFiles, k)
+	}
 }
 
 func (c *testConfig) runPipeline() {
@@ -80,7 +103,7 @@ func (c *testConfig) runPipeline() {
 			index := j % len(formats)
 			// Format like RFC3339Nano, but nanoseconds are zero-padded, thus all times have equal length.
 			json := fmt.Sprintf(formats[index], curTimeStr)
-			input.In(10, sourceNames[rand.Int()%len(sourceNames)], 0, []byte(json))
+			input.In(10, sourceNames[rand.Int()%len(sourceNames)], test.NewOffset(0), []byte(json))
 		}
 		// just to make sure that events from the current iteration are processed in the plugin
 		time.Sleep(10 * time.Millisecond)
@@ -118,10 +141,7 @@ func TestThrottle(t *testing.T) {
 		TimeField:      "",
 		DefaultLimit:   int64(defaultLimit),
 	}
-	err := cfg.Parse(config, nil)
-	if err != nil {
-		logger.Panic(err.Error())
-	}
+	test.NewConfig(config, nil)
 
 	tconf := testConfig{t, config, eventsTotal, iterations}
 	tconf.runPipeline()
@@ -151,10 +171,7 @@ func TestThrottleNoLimit(t *testing.T) {
 		TimeField:      "",
 		DefaultLimit:   int64(defaultLimit),
 	}
-	err := cfg.Parse(config, nil)
-	if err != nil {
-		logger.Panic(err.Error())
-	}
+	test.NewConfig(config, nil)
 
 	tconf := testConfig{t, config, eventsTotal, iterations}
 	tconf.runPipeline()
@@ -178,20 +195,17 @@ func TestSizeThrottle(t *testing.T) {
 
 	config := &Config{
 		Rules: []RuleConfig{
-			{Limit: int64(limitA), LimitKind: "size", Conditions: map[string]string{"k8s_ns": "ns_1"}},
-			{Limit: int64(limitB), LimitKind: "size", Conditions: map[string]string{"k8s_ns": "ns_2"}},
+			{Limit: int64(limitA), LimitKind: limitKindSize, Conditions: map[string]string{"k8s_ns": "ns_1"}},
+			{Limit: int64(limitB), LimitKind: limitKindSize, Conditions: map[string]string{"k8s_ns": "ns_2"}},
 		},
 		BucketsCount:   buckets,
 		BucketInterval: "100ms",
 		ThrottleField:  "k8s_pod",
 		TimeField:      "",
 		DefaultLimit:   int64(defaultLimit),
-		LimitKind:      "size",
+		LimitKind:      limitKindSize,
 	}
-	err := cfg.Parse(config, nil)
-	if err != nil {
-		logger.Panic(err.Error())
-	}
+	test.NewConfig(config, nil)
 
 	tconf := testConfig{t, config, eventsTotal, iterations}
 	tconf.runPipeline()
@@ -216,7 +230,7 @@ func TestMixedThrottle(t *testing.T) {
 	config := &Config{
 		Rules: []RuleConfig{
 			{Limit: int64(limitA), Conditions: map[string]string{"k8s_ns": "ns_1"}},
-			{Limit: int64(limitB), LimitKind: "size", Conditions: map[string]string{"k8s_ns": "ns_2"}},
+			{Limit: int64(limitB), LimitKind: limitKindSize, Conditions: map[string]string{"k8s_ns": "ns_2"}},
 		},
 		BucketsCount:   buckets,
 		BucketInterval: "100ms",
@@ -224,10 +238,7 @@ func TestMixedThrottle(t *testing.T) {
 		TimeField:      "",
 		DefaultLimit:   int64(defaultLimit),
 	}
-	err := cfg.Parse(config, nil)
-	if err != nil {
-		logger.Panic(err.Error())
-	}
+	test.NewConfig(config, nil)
 
 	tconf := testConfig{t, config, eventsTotal, iterations}
 	tconf.runPipeline()
@@ -247,9 +258,9 @@ func TestRedisThrottle(t *testing.T) {
 	defaultLimit := 3
 	eventsTotal := 3
 
-	config := test.NewConfig(&Config{
+	config := &Config{
 		Rules: []RuleConfig{
-			{Limit: int64(defaultLimit), LimitKind: "count"},
+			{Limit: int64(defaultLimit), LimitKind: limitKindCount},
 		},
 		BucketsCount:   1,
 		BucketInterval: "2s",
@@ -263,7 +274,8 @@ func TestRedisThrottle(t *testing.T) {
 		ThrottleField:  "k8s_pod",
 		TimeField:      "",
 		DefaultLimit:   int64(defaultLimit),
-	}, nil)
+	}
+	test.NewConfig(config, nil)
 
 	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
 	outEvents := 0
@@ -283,10 +295,10 @@ func TestRedisThrottle(t *testing.T) {
 		`{"time":"%s","k8s_ns":"not_matched","k8s_pod":"pod_1"}`,
 	}
 
-	for i := 0; i < eventsTotal; i++ {
+	for i := range eventsTotal {
 		json := fmt.Sprintf(events[i], time.Now().Format(time.RFC3339Nano))
 
-		input.In(10, sourceNames[rand.Int()%len(sourceNames)], 0, []byte(json))
+		input.In(10, sourceNames[rand.Int()%len(sourceNames)], test.NewOffset(0), []byte(json))
 
 		time.Sleep(300 * time.Millisecond)
 	}
@@ -306,9 +318,9 @@ func TestRedisThrottleMultiPipes(t *testing.T) {
 
 	defaultLimit := 20
 
-	config := test.NewConfig(&Config{
+	config := &Config{
 		Rules: []RuleConfig{
-			{Limit: int64(defaultLimit), LimitKind: "count"},
+			{Limit: int64(defaultLimit), LimitKind: limitKindCount},
 		},
 		BucketsCount:   1,
 		BucketInterval: "2m",
@@ -322,7 +334,8 @@ func TestRedisThrottleMultiPipes(t *testing.T) {
 		ThrottleField:  "k8s_pod",
 		TimeField:      "",
 		DefaultLimit:   int64(defaultLimit),
-	}, nil)
+	}
+	test.NewConfig(config, nil)
 
 	muFirstPipe := sync.Mutex{}
 	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false), "name")
@@ -364,18 +377,18 @@ func TestRedisThrottleMultiPipes(t *testing.T) {
 		`{"time":"%s","k8s_ns":"ns_3","k8s_pod":"pod_1"}`,
 		`{"time":"%s","k8s_ns":"ns_4","k8s_pod":"pod_1"}`,
 	}
-	for i := 0; i < len(firstPipeEvents); i++ {
+	for i := range len(firstPipeEvents) {
 		json := fmt.Sprintf(firstPipeEvents[i], time.Now().Format(time.RFC3339Nano))
-		input.In(10, sourceNames[rand.Int()%len(sourceNames)], 0, []byte(json))
+		input.In(10, sourceNames[rand.Int()%len(sourceNames)], test.NewOffset(0), []byte(json))
 		// timeout required due shifting time call to redis
 		time.Sleep(100 * time.Millisecond)
 	}
 	// limit is 1 while events count is 3
 	assert.Greater(t, len(firstPipeEvents), outEvents, "wrong in events count")
 
-	for i := 0; i < len(secondPipeEvents); i++ {
+	for i := range len(secondPipeEvents) {
 		json := fmt.Sprintf(secondPipeEvents[i], time.Now().Format(time.RFC3339Nano))
-		inputSec.In(10, sourceNames[rand.Int()%len(sourceNames)], 0, []byte(json))
+		inputSec.In(10, sourceNames[rand.Int()%len(sourceNames)], test.NewOffset(0), []byte(json))
 		// timeout required due shifting time call to redis
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -390,41 +403,50 @@ func TestRedisThrottleMultiPipes(t *testing.T) {
 	})
 }
 
-func TestRedisThrottleWithCustomLimitData(t *testing.T) {
-	s, err := miniredis.Run()
-	require.NoError(t, err)
-	defer s.Close()
+func TestParseLimits(t *testing.T) {
+	defaultLimitA := 4
+	defaultLimitB := 4
+	changedLimit := 2
+	eventsTotal := 8
 
-	// set distributed redis limit
-	require.NoError(t, s.Set("custom_limit_key", `{"count_limit":"1"}`))
-
-	defaultLimit := 3
-	eventsTotal := 3
-	config := test.NewConfig(&Config{
+	config := &Config{
 		Rules: []RuleConfig{
-			{Limit: int64(defaultLimit), LimitKind: "count"},
+			{
+				Limit:      int64(defaultLimitA),
+				LimitKind:  limitKindCount,
+				Conditions: map[string]string{"k8s_ns": "ns_1"},
+				LimitDistribution: LimitDistributionConfig{
+					Field: "level",
+					Ratios: []ComplexRatio{
+						{Ratio: 0.5, Values: []string{"error"}},
+						{Ratio: 0.25, Values: []string{"warn", "info"}},
+					},
+				},
+			},
+			{
+				Limit:      int64(defaultLimitB),
+				LimitKind:  limitKindCount,
+				Conditions: map[string]string{"k8s_ns": "ns_2"},
+			},
 		},
 		BucketsCount:   1,
 		BucketInterval: "2s",
 		RedisBackendCfg: RedisBackendConfig{
-			Endpoint:          s.Addr(),
-			Password:          "",
-			LimiterKeyField:   "throttle_key",
-			LimiterKeyField_:  []string{"throttle_key"},
-			LimiterValueField: "count_limit",
-			SyncInterval:      "100ms",
-			WorkerCount:       2,
+			Endpoint:                 "",
+			Password:                 "",
+			SyncInterval:             "100ms",
+			WorkerCount:              2,
+			LimiterValueField:        "max_pod_log_count",
+			LimiterDistributionField: "distribution_field_example",
 		},
 		LimiterBackend: "redis",
 		ThrottleField:  "k8s_pod",
 		TimeField:      "",
-		DefaultLimit:   int64(defaultLimit),
-	}, nil)
+		DefaultLimit:   int64(defaultLimitA + defaultLimitB),
+	}
+	test.NewConfig(config, nil)
 
-	p, input, output := test.NewPipelineMock(
-		test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false),
-		"name",
-	)
+	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
 	outEvents := 0
 	output.SetOutFn(func(e *pipeline.Event) {
 		outEvents++
@@ -437,16 +459,80 @@ func TestRedisThrottleWithCustomLimitData(t *testing.T) {
 	}
 
 	events := []string{
-		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","throttle_key":"custom_limit_key"}`,
-		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","throttle_key":"custom_limit_key"}`,
-		`{"time":"%s","k8s_ns":"not_matched","k8s_pod":"pod_1","throttle_key":"custom_limit_key"}`,
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","level":"error"}`,
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","level":"error"}`,
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","level":"warn"}`,
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","level":"info"}`,
+
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","level":"error"}`,
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","level":"error"}`,
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","level":"warn"}`,
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","level":"info"}`,
 	}
 
-	nowTs := time.Now().Format(time.RFC3339Nano)
-	for i := 0; i < eventsTotal; i++ {
-		json := fmt.Sprintf(events[i], nowTs)
+	data := `{
+  "a:pod_1": {
+    "key": "test_pipeline_k8s_pod_pod_1_limit",
+    "kind": "count",
+    "limit": 4,
+    "distribution": {
+      "field": "level",
+      "ratios": [
+        {
+          "ratio": 0.5,
+          "values": [
+            "error"
+          ]
+        },
+        {
+          "ratio": 0.25,
+          "values": [
+            "info",
+            "warn"
+          ]
+        }
+      ],
+      "enabled": true
+    }
+  },
+  "b:pod_1": {
+    "key": "test_pipeline_k8s_pod_pod_1_limit",
+    "kind": "count",
+    "limit": 2,
+	"distribution": {
+      "field": "",
+      "ratios": [],
+      "enabled": false
+    }
+  }
+}`
 
-		input.In(10, sourceNames[rand.Int()%len(sourceNames)], 0, []byte(json))
+	limitersMu.RLock()
+	lm, has := limiters[p.Name]
+	limitersMu.RUnlock()
+	assert.True(t, has, "key must exist in the map")
+	assert.NotNil(t, lm, "the map object must be non-nil")
+
+	require.NoError(t, lm.parseLimits([]byte(data)))
+
+	assert.Equal(t, 2, len(lm.limsCfg))
+
+	podLimiter1Cfg := lm.lims["a:pod_1"].limiter.getLimitCfg()
+	podLimiter2Cfg := lm.lims["b:pod_1"].limiter.getLimitCfg()
+
+	assert.Equal(t, int64(defaultLimitA), podLimiter1Cfg.Limit)
+	assert.Equal(t, int64(changedLimit), podLimiter2Cfg.Limit)
+
+	assert.Equal(t, limitKindCount, podLimiter1Cfg.Kind)
+	assert.Equal(t, limitKindCount, podLimiter2Cfg.Kind)
+
+	assert.Equal(t, true, podLimiter1Cfg.Distribution.Enabled)
+	assert.Equal(t, false, podLimiter2Cfg.Distribution.Enabled)
+
+	for i := range eventsTotal {
+		json := fmt.Sprintf(events[i], time.Now().Format(time.RFC3339Nano))
+
+		input.In(10, sourceNames[rand.Int()%len(sourceNames)], test.NewOffset(0), []byte(json))
 
 		time.Sleep(300 * time.Millisecond)
 	}
@@ -459,12 +545,211 @@ func TestRedisThrottleWithCustomLimitData(t *testing.T) {
 	})
 }
 
+func TestSaveLimitsToFile(t *testing.T) {
+	defaultLimitA := 4
+	defaultLimitB := 4
+	eventsTotal := 8
+	limitsFilename := createLimitsFile("")
+
+	config := &Config{
+		Rules: []RuleConfig{
+			{
+				Limit:      int64(defaultLimitA),
+				LimitKind:  limitKindCount,
+				Conditions: map[string]string{"k8s_ns": "ns_1"},
+				LimitDistribution: LimitDistributionConfig{
+					Field: "level",
+					Ratios: []ComplexRatio{
+						{Ratio: 0.5, Values: []string{"error"}},
+						{Ratio: 0.25, Values: []string{"warn", "info"}},
+					},
+				},
+			},
+			{
+				Limit:      int64(defaultLimitB),
+				LimitKind:  limitKindCount,
+				Conditions: map[string]string{"k8s_ns": "ns_2"},
+			},
+		},
+		BucketsCount:   1,
+		BucketInterval: "2s",
+		RedisBackendCfg: RedisBackendConfig{
+			Endpoint:                 "",
+			Password:                 "",
+			SyncInterval:             "100ms",
+			WorkerCount:              2,
+			LimiterValueField:        "max_pod_log_count",
+			LimiterDistributionField: "distribution_field_example",
+			LimitsFile:               limitsFilename,
+		},
+		LimiterBackend: "redis",
+		ThrottleField:  "k8s_pod",
+		TimeField:      "",
+		DefaultLimit:   int64(defaultLimitA + defaultLimitB),
+	}
+	test.NewConfig(config, nil)
+
+	p, input, _ := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
+
+	sourceNames := []string{
+		`source_1`,
+		`source_2`,
+		`source_3`,
+	}
+
+	events := []string{
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","level":"error"}`,
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","level":"error"}`,
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","level":"warn"}`,
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1","level":"info"}`,
+
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","level":"error"}`,
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","level":"error"}`,
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","level":"warn"}`,
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1","level":"info"}`,
+	}
+
+	limitersMu.RLock()
+	lm, has := limiters[p.Name]
+	limitersMu.RUnlock()
+	assert.True(t, has, "key must exist in the map")
+	assert.NotNil(t, lm, "the map object must be non-nil")
+
+	for i := range eventsTotal {
+		json := fmt.Sprintf(events[i], time.Now().Format(time.RFC3339Nano))
+
+		input.In(10, sourceNames[rand.Int()%len(sourceNames)], test.NewOffset(0), []byte(json))
+
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	p.Stop()
+
+	lm.saveLimits()
+	limitsFileData, err := os.ReadFile(limitsFilename)
+	require.NoError(t, err)
+
+	require.NoError(t, lm.parseLimits(limitsFileData))
+
+	podLimiter1Cfg := lm.lims["a:pod_1"].limiter.getLimitCfg()
+	podLimiter2Cfg := lm.lims["b:pod_1"].limiter.getLimitCfg()
+
+	assert.Equal(t, int64(defaultLimitA), podLimiter1Cfg.Limit)
+	assert.Equal(t, int64(defaultLimitB), podLimiter2Cfg.Limit)
+
+	assert.Equal(t, limitKindCount, podLimiter1Cfg.Kind)
+	assert.Equal(t, limitKindCount, podLimiter2Cfg.Kind)
+
+	assert.Equal(t, true, podLimiter1Cfg.Distribution.Enabled)
+	assert.Equal(t, false, podLimiter2Cfg.Distribution.Enabled)
+
+	err = os.Remove(limitsFilename)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		throttleMapsCleanup()
+	})
+}
+
+func TestRedisOverwritesLimitsFromFile(t *testing.T) {
+	s, err := miniredis.Run()
+	require.NoError(t, err)
+	defer s.Close()
+
+	require.NoError(t, s.Set("test_pipeline_k8s_pod_pod_1_limit", `{"count_limit":"1"}`))
+
+	data := `{
+  "a:pod_1": {
+      "key": "test_pipeline_k8s_pod_pod_1_limit",
+      "kind": "count",
+      "limit": 2,
+	  "distribution": {
+		"field": "",
+		"ratios": [],
+		"enabled": false
+	  }
+  }
+}`
+
+	defaultLimit := 3
+	fileLimit := 2
+	redisLimit := 1
+	eventsTotal := 3
+	limitsFilename := createLimitsFile(data)
+
+	config := &Config{
+		Rules: []RuleConfig{
+			{Limit: int64(defaultLimit), LimitKind: limitKindCount},
+		},
+		BucketsCount:   1,
+		BucketInterval: "2s",
+		RedisBackendCfg: RedisBackendConfig{
+			Endpoint:          s.Addr(),
+			Password:          "",
+			SyncInterval:      "100ms",
+			WorkerCount:       2,
+			LimiterValueField: "count_limit",
+			LimitsFile:        limitsFilename,
+		},
+		LimiterBackend: "redis",
+		ThrottleField:  "k8s_pod",
+		TimeField:      "",
+		DefaultLimit:   int64(defaultLimit),
+	}
+	test.NewConfig(config, nil)
+
+	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
+	outEvents := 0
+	output.SetOutFn(func(e *pipeline.Event) {
+		outEvents++
+	})
+
+	sourceNames := []string{
+		`source_1`,
+		`source_2`,
+		`source_3`,
+	}
+
+	events := []string{
+		`{"time":"%s","k8s_ns":"ns_1","k8s_pod":"pod_1"}`,
+		`{"time":"%s","k8s_ns":"ns_2","k8s_pod":"pod_1"}`,
+		`{"time":"%s","k8s_ns":"not_matched","k8s_pod":"pod_1"}`,
+	}
+
+	limitersMu.RLock()
+	lm, has := limiters[p.Name]
+	limitersMu.RUnlock()
+	assert.True(t, has, "key must exist in the map")
+	assert.NotNil(t, lm, "the map object must be non-nil")
+
+	podLimiter1Cfg := lm.lims["a:pod_1"].limiter.getLimitCfg()
+	assert.Equal(t, int64(fileLimit), podLimiter1Cfg.Limit)
+
+	for i := range eventsTotal {
+		json := fmt.Sprintf(events[i], time.Now().Format(time.RFC3339Nano))
+
+		input.In(10, sourceNames[rand.Int()%len(sourceNames)], test.NewOffset(0), []byte(json))
+
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	p.Stop()
+
+	podLimiter1Cfg = lm.lims["a:pod_1"].limiter.getLimitCfg()
+	assert.Equal(t, int64(redisLimit), podLimiter1Cfg.Limit)
+
+	err = os.Remove(limitsFilename)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		throttleMapsCleanup()
+	})
+}
+
 func TestThrottleLimiterExpiration(t *testing.T) {
 	defaultLimit := 3
 	eventsTotal := 3
-	config := test.NewConfig(&Config{
+	config := &Config{
 		Rules: []RuleConfig{
-			{Limit: int64(defaultLimit), LimitKind: "count"},
+			{Limit: int64(defaultLimit), LimitKind: limitKindCount},
 		},
 		BucketsCount:      1,
 		BucketInterval:    "100ms",
@@ -472,7 +757,8 @@ func TestThrottleLimiterExpiration(t *testing.T) {
 		TimeField:         "",
 		DefaultLimit:      int64(defaultLimit),
 		LimiterExpiration: "300ms",
-	}, nil)
+	}
+	test.NewConfig(config, nil)
 
 	p, input, _ := test.NewPipelineMock(
 		test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false),
@@ -492,10 +778,10 @@ func TestThrottleLimiterExpiration(t *testing.T) {
 	}
 
 	nowTs := time.Now().Format(time.RFC3339Nano)
-	for i := 0; i < eventsTotal; i++ {
+	for i := range eventsTotal {
 		json := fmt.Sprintf(events[i], nowTs)
 
-		input.In(10, sourceNames[rand.Int()%len(sourceNames)], 0, []byte(json))
+		input.In(10, sourceNames[rand.Int()%len(sourceNames)], test.NewOffset(0), []byte(json))
 
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -550,13 +836,108 @@ func TestThrottleRedisFallbackToInMemory(t *testing.T) {
 		DefaultLimit:   int64(defaultLimit),
 		LimiterBackend: "redis",
 	}
-	err := cfg.Parse(config, nil)
-	if err != nil {
-		logger.Panic(err.Error())
-	}
+	test.NewConfig(config, nil)
 
 	tconf := testConfig{t, config, eventsTotal, iterations}
 	tconf.runPipeline()
+	t.Cleanup(func() {
+		throttleMapsCleanup()
+	})
+}
+
+func TestThrottleWithDistribution(t *testing.T) {
+	defaultLimit := 12
+	config := &Config{
+		ThrottleField:  "k8s_pod",
+		DefaultLimit:   int64(defaultLimit),
+		BucketsCount:   1,
+		BucketInterval: "1s",
+		LimitDistribution: LimitDistributionConfig{
+			Field: "level",
+			Ratios: []ComplexRatio{
+				{Ratio: 0.5, Values: []string{"error"}},
+				{Ratio: 0.3, Values: []string{"warn", "info"}},
+			},
+		},
+	}
+	test.NewConfig(config, nil)
+
+	p, input, output := test.NewPipelineMock(
+		test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false),
+		"name",
+	)
+
+	wg := &sync.WaitGroup{}
+	wg.Add(defaultLimit)
+
+	outEvents := map[string]int{}
+	output.SetOutFn(func(e *pipeline.Event) {
+		level := strings.Clone(e.Root.Dig("level").AsString())
+		outEvents[level]++
+		wg.Done()
+	})
+
+	// error - limit 6
+	// info, warn - limit 4
+	// default - limit 2
+	events := []string{
+		`{"time":"%s","k8s_pod":"pod_1","level":"error"}`, // 1/6
+		`{"time":"%s","k8s_pod":"pod_1","level":"info"}`,  // 1/4
+		`{"time":"%s","k8s_pod":"pod_1","level":"error"}`, // 2/6
+		`{"time":"%s","k8s_pod":"pod_1","level":""}`,      // 1/2
+		`{"time":"%s","k8s_pod":"pod_1","level":"debug"}`, // 2/2
+		`{"time":"%s","k8s_pod":"pod_1","level":"error"}`, // 3/6
+		`{"time":"%s","k8s_pod":"pod_1","level":"error"}`, // 4/6
+		`{"time":"%s","k8s_pod":"pod_1","level":"debug"}`, // steal from "info, warn" - 2/4
+		`{"time":"%s","k8s_pod":"pod_1","level":"warn"}`,  // 3/4
+		`{"time":"%s","k8s_pod":"pod_1","level":"error"}`, // 5/6
+		`{"time":"%s","k8s_pod":"pod_1","level":"info"}`,  // 4/4
+		`{"time":"%s","k8s_pod":"pod_1","level":"debug"}`, // steal from "error" - 6/6
+		`{"time":"%s","k8s_pod":"pod_1","level":"info"}`,  // throttled
+		`{"time":"%s","k8s_pod":"pod_1","level":"warn"}`,  // throttled
+		`{"time":"%s","k8s_pod":"pod_1","level":""}`,      // throttled
+		`{"time":"%s","k8s_pod":"pod_1","level":"error"}`, // throttled
+		`{"time":"%s","k8s_pod":"pod_1","level":"debug"}`, // throttled
+	}
+
+	wantOutEvents := map[string]int{
+		"error": 5,
+		"info":  2,
+		"warn":  1,
+		"debug": 3,
+		"":      1,
+	}
+
+	nowTs := time.Now().Format(time.RFC3339Nano)
+	for i := range len(events) {
+		json := fmt.Sprintf(events[i], nowTs)
+		input.In(0, "test", test.NewOffset(0), []byte(json))
+	}
+
+	wgWaitWithTimeout := func(wg *sync.WaitGroup, timeout time.Duration) bool {
+		c := make(chan struct{})
+		go func() {
+			defer close(c)
+			wg.Wait()
+		}()
+		select {
+		case <-c:
+			return false
+		case <-time.After(timeout):
+			return true
+		}
+	}
+
+	timeout := wgWaitWithTimeout(wg, 5*time.Second)
+	p.Stop()
+
+	require.False(t, timeout, "timeout expired")
+
+	require.Equal(t, len(wantOutEvents), len(outEvents), "wrong outEvents size")
+	for k, v := range outEvents {
+		require.Equal(t, wantOutEvents[k], v, fmt.Sprintf("wrong value in outEvents with key %q", k))
+	}
+
 	t.Cleanup(func() {
 		throttleMapsCleanup()
 	})

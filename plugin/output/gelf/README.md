@@ -16,6 +16,8 @@ GELF messages are separated by null byte. Each message is a JSON with the follow
 Every field with an underscore prefix `_` will be treated as an extra field.
 Allowed characters in field names are letters, numbers, underscores, dashes, and dots.
 
+Supports [dead queue](/plugin/output/README.md#dead-queue).
+
 ### Config params
 **`endpoint`** *`string`* *`required`* 
 
@@ -71,9 +73,10 @@ Which field of the event should be used as `timestamp` GELF field.
 
 <br>
 
-**`timestamp_field_format`** *`string`* *`default=rfc3339nano`* *`options=ansic|unixdate|rubydate|rfc822|rfc822z|rfc850|rfc1123|rfc1123z|rfc3339|rfc3339nano|kitchen|stamp|stampmilli|stampmicro|stampnano|unixtime`* 
+**`timestamp_field_format`** *`string`* *`default=rfc3339nano`* 
 
-In which format timestamp field should be parsed.
+In which format timestamp field should be parsed. Can be specified as a datetime layout in Go [time.Parse](https://pkg.go.dev/time#Parse) format or by alias.
+List of available datetime format aliases can be found [here](/pipeline/README.md#datetime-parse-formats).
 
 <br>
 
@@ -115,6 +118,31 @@ If both batch_size and batch_size_bytes are set, they will work together.
 **`batch_flush_timeout`** *`cfg.Duration`* *`default=200ms`* 
 
 After this timeout the batch will be sent even if batch isn't completed.
+
+<br>
+
+**`retry`** *`int`* *`default=0`* 
+
+After an insert error, fall with a non-zero exit code or not. A configured deadqueue disables fatal exits.
+
+<br>
+
+**`fatal_on_failed_insert`** *`bool`* *`default=false`* 
+
+After an insert error, fall with a non-zero exit code or not
+**Experimental feature**
+
+<br>
+
+**`retention`** *`cfg.Duration`* *`default=1s`* 
+
+Retention milliseconds for retry to DB.
+
+<br>
+
+**`retention_exponentially_multiplier`** *`int`* *`default=2`* 
+
+Multiplier for exponential increase of retention between retries
 
 <br>
 

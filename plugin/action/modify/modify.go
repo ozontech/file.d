@@ -2,14 +2,18 @@ package modify
 
 import (
 	"github.com/ozontech/file.d/cfg"
+	"github.com/ozontech/file.d/cfg/substitution"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
 	"go.uber.org/zap"
 )
 
 /*{ introduction
-It modifies the content for a field. It works only with strings.
+It modifies the content for a field or add new field. It works only with strings.
 You can provide an unlimited number of config parameters. Each parameter handled as `cfg.FieldSelector`:`cfg.Substitution`.
+When `_skip_empty` is set to `true`, the field won't be modified/added in the case of field value is empty.
+
+> Note: When used to add new nested fields, each child field is added step by step, which can cause performance issues.
 
 **Example:**
 ```yaml
@@ -36,11 +40,24 @@ The resulting event could look like:
 ```
 }*/
 
+const (
+	filterBufInitSize = 1024
+
+	skipEmptyKey = "_skip_empty"
+)
+
+type fieldOp struct {
+	field []string
+	ops   []substitution.SubstitutionOp
+}
+
 type Plugin struct {
-	config *Config
-	logger *zap.SugaredLogger
-	ops    map[string][]cfg.SubstitutionOp
-	buf    []byte
+	config    *Config
+	logger    *zap.Logger
+	fieldOps  []fieldOp
+	skipEmpty bool
+	buf       []byte
+	fieldBuf  []byte
 }
 
 type Config map[string]string
@@ -58,20 +75,31 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
 	p.config = config.(*Config)
-	p.ops = make(map[string][]cfg.SubstitutionOp)
-	p.logger = params.Logger
+	p.fieldOps = make([]fieldOp, 0, len(*p.config))
+	p.logger = params.Logger.Desugar()
 
+	filtersBuf := make([]byte, 0, filterBufInitSize)
 	for key, value := range *p.config {
-		ops, err := cfg.ParseSubstitution(value)
+		if key == skipEmptyKey {
+			p.skipEmpty = value == "true"
+			continue
+		}
+
+		// if there are field filters in substitutions, they will have single buffer for all
+		// substitution ops in this plugin
+		ops, err := substitution.ParseSubstitution(value, filtersBuf, p.logger)
 		if err != nil {
-			p.logger.Fatalf("can't parse substitution: %s", err.Error())
+			p.logger.Fatal("can't parse substitution", zap.Error(err))
 		}
 
 		if len(ops) == 0 {
 			continue
 		}
 
-		p.ops[key] = ops
+		p.fieldOps = append(p.fieldOps, fieldOp{
+			field: cfg.ParseFieldSelector(key),
+			ops:   ops,
+		})
 	}
 }
 
@@ -79,20 +107,29 @@ func (p *Plugin) Stop() {
 }
 
 func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
-	for field, list := range p.ops {
+	for _, fo := range p.fieldOps {
 		p.buf = p.buf[:0]
-		for _, op := range list {
+		for _, op := range fo.ops {
 			switch op.Kind {
-			case cfg.SubstitutionOpKindRaw:
+			case substitution.SubstitutionOpKindRaw:
 				p.buf = append(p.buf, op.Data[0]...)
-			case cfg.SubstitutionOpKindField:
-				p.buf = append(p.buf, event.Root.Dig(op.Data...).AsBytes()...)
+			case substitution.SubstitutionOpKindField:
+				p.fieldBuf = p.fieldBuf[:0]
+				fieldData := event.Root.Dig(op.Data...).AsBytes()
+				p.fieldBuf = append(p.fieldBuf, fieldData...)
+				for i := 0; i < len(op.Filters); i++ {
+					p.fieldBuf = op.Filters[i].Apply(p.fieldBuf, p.fieldBuf)
+				}
+				p.buf = append(p.buf, p.fieldBuf...)
 			default:
-				p.logger.Panicf("unknown substitution kind %d", op.Kind)
+				p.logger.Panic("unknown substitution kind", zap.Int("substitution_kind", int(op.Kind)))
 			}
 		}
 
-		event.Root.AddFieldNoAlloc(event.Root, field).MutateToBytesCopy(event.Root, p.buf)
+		if p.skipEmpty && len(p.buf) == 0 {
+			continue
+		}
+		pipeline.CreateNestedField(event.Root, fo.field).MutateToBytesCopy(event.Root, p.buf)
 	}
 
 	return pipeline.ActionPass

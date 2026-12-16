@@ -88,8 +88,9 @@ func TestPipeline(t *testing.T) {
 	}
 
 	for _, tCase := range cases {
-		tCase := tCase
 		t.Run(tCase.name, func(t *testing.T) {
+			t.Parallel()
+
 			config := test.NewConfig(&Config{}, nil)
 			p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeOr, nil, false))
 
@@ -110,7 +111,7 @@ func TestPipeline(t *testing.T) {
 			})
 
 			for _, event := range tCase.eventsIn {
-				input.In(event.sourceID, event.sourceName, event.offset, event.bytes)
+				input.In(event.sourceID, event.sourceName, test.NewOffset(event.offset), event.bytes)
 			}
 
 			wg.Wait()

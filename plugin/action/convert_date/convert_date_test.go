@@ -6,11 +6,14 @@ import (
 
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/test"
+	"github.com/ozontech/file.d/xtime"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestConvert(t *testing.T) {
-	config := test.NewConfig(&Config{SourceFormats: []string{"rfc3339nano", "rfc3339", "ansic", pipeline.UnixTime, "nginx_errorlog"}}, nil)
+	config := &Config{SourceFormats: []string{"rfc3339nano", "rfc3339", "ansic", xtime.UnixTime, "nginx_errorlog"}}
+	test.NewConfig(config, nil)
+
 	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
 	wg := &sync.WaitGroup{}
 	wg.Add(3)
@@ -21,9 +24,9 @@ func TestConvert(t *testing.T) {
 		wg.Done()
 	})
 
-	input.In(0, "test.log", 0, []byte(`{"time":998578502}`))
-	input.In(0, "test.log", 0, []byte(`{"time":998578999.1346}`))
-	input.In(0, "test.log", 0, []byte(`{"time":"2022/02/07 13:06:14"}`))
+	input.In(0, "test.log", test.NewOffset(0), []byte(`{"time":998578502}`))
+	input.In(0, "test.log", test.NewOffset(0), []byte(`{"time":998578999.1346}`))
+	input.In(0, "test.log", test.NewOffset(0), []byte(`{"time":"2022/02/07 13:06:14"}`))
 
 	wg.Wait()
 	p.Stop()
@@ -35,7 +38,12 @@ func TestConvert(t *testing.T) {
 }
 
 func TestConvertFail(t *testing.T) {
-	config := test.NewConfig(&Config{SourceFormats: []string{"rfc3339nano", "rfc3339", "ansic"}, RemoveOnFail: true}, nil)
+	config := &Config{
+		SourceFormats: []string{"rfc3339nano", "rfc3339", "ansic"},
+		RemoveOnFail:  true,
+	}
+	test.NewConfig(config, nil)
+
 	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
@@ -45,7 +53,7 @@ func TestConvertFail(t *testing.T) {
 		wg.Done()
 	})
 
-	input.In(0, "test.log", 0, []byte(`{"time":"XXX"}`))
+	input.In(0, "test.log", test.NewOffset(0), []byte(`{"time":"XXX"}`))
 
 	wg.Wait()
 	p.Stop()

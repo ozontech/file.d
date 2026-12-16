@@ -4,8 +4,8 @@ import (
 	"strconv"
 	"testing"
 
+	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/stretchr/testify/require"
-	insaneJSON "github.com/vitkovskii/insane-json"
 )
 
 func Test_processor_isMatch(t *testing.T) {
@@ -91,6 +91,8 @@ func Test_processor_isMatch(t *testing.T) {
 
 	for i, tc := range tcs {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+
 			proc := processor{
 				busyActions: []bool{false},
 				actionInfos: []*ActionPluginStaticInfo{
@@ -102,7 +104,7 @@ func Test_processor_isMatch(t *testing.T) {
 			}
 
 			event := newEvent()
-			require.NoError(t, event.parseJSON([]byte(tc.Log)))
+			require.NoError(t, event.Root.DecodeString(tc.Log))
 
 			ok := proc.isMatch(0, event)
 			insaneJSON.Release(event.Root)

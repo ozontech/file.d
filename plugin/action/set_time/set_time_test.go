@@ -2,14 +2,16 @@ package set_time
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/test"
+	"github.com/ozontech/file.d/xtime"
+	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/stretchr/testify/require"
-	insaneJSON "github.com/vitkovskii/insane-json"
-	"go.uber.org/atomic"
 )
 
 func TestPlugin_Do(t *testing.T) {
@@ -29,7 +31,7 @@ func TestPlugin_Do(t *testing.T) {
 		{
 			Name: "unix",
 			Config: &Config{
-				Format: pipeline.UnixTime,
+				Format: xtime.UnixTime,
 				Field:  "time",
 			},
 			Root: `{}`,
@@ -114,15 +116,14 @@ func TestPlugin_Do(t *testing.T) {
 	for _, tc := range tcs {
 		t.Run(tc.Name, func(t *testing.T) {
 			require.NoError(t, root.DecodeString(tc.Root))
-
-			config := test.NewConfig(tc.Config, nil)
+			cfg.Parse(tc.Config, nil)
 
 			plugin := &Plugin{}
 			event := &pipeline.Event{
 				Root: root,
 			}
 
-			plugin.Start(config, nil)
+			plugin.Start(tc.Config, nil)
 			result := plugin.do(event, now)
 
 			require.Equal(t, tc.ExpResult, result)
@@ -132,17 +133,17 @@ func TestPlugin_Do(t *testing.T) {
 }
 
 func TestE2E_Plugin(t *testing.T) {
-	config := test.NewConfig(&Config{Format: pipeline.UnixTime, Field: "timestamp"}, nil)
+	config := test.NewConfig(&Config{Format: xtime.UnixTime, Field: "timestamp"}, nil)
 	p, input, output := test.NewPipelineMock(test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false))
 
 	counter := atomic.Int32{}
 	output.SetOutFn(func(e *pipeline.Event) {
 		require.NotEqual(t, "", e.Root.Dig("timestamp").AsString(), "wrong out event")
-		counter.Dec()
+		counter.Add(-1)
 	})
 
 	counter.Add(1)
-	input.In(0, "test.log", 0, []byte(`{"message":123}`))
+	input.In(0, "test.log", test.NewOffset(0), []byte(`{"message":123}`))
 
 	for counter.Load() != 0 {
 		time.Sleep(time.Millisecond * 10)

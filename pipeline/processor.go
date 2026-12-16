@@ -1,9 +1,12 @@
 package pipeline
 
 import (
+	"errors"
+	"sync/atomic"
+
 	"github.com/ozontech/file.d/logger"
-	insaneJSON "github.com/vitkovskii/insane-json"
-	"go.uber.org/atomic"
+	"github.com/ozontech/file.d/pipeline/doif"
+	insaneJSON "github.com/ozontech/insane-json"
 	"go.uber.org/zap"
 )
 
@@ -51,16 +54,16 @@ func allEventStatuses() []eventStatus {
 
 // processor is a goroutine which doing pipeline actions
 type processor struct {
-	id            int
-	streamer      *streamer
-	metricsHolder *metricsHolder
-	output        OutputPlugin
-	finalize      finalizeFn
+	id       int
+	streamer *streamer
+	router   *Router
+	finalize finalizeFn
 
 	activeCounter *atomic.Int32
 
 	actions          []ActionPlugin
 	actionInfos      []*ActionPluginStaticInfo
+	actionMetrics    *actionMetrics
 	busyActions      []bool
 	busyActionsTotal int
 	actionWatcher    *actionWatcher
@@ -68,23 +71,25 @@ type processor struct {
 
 	metricsValues []string
 
-	incMaxEventSizeExceeded func()
+	incMaxEventSizeExceeded      func(lvs ...string)
+	incCountEventPanicsRecovered func()
 }
 
 func newProcessor(
 	id int,
-	metricsHolder *metricsHolder,
+	actionMetrics *actionMetrics,
 	activeCounter *atomic.Int32,
-	output OutputPlugin,
+	router *Router,
 	streamer *streamer,
 	finalizeFn finalizeFn,
-	incMaxEventSizeExceededFn func(),
+	incMaxEventSizeExceededFn func(lvs ...string),
+	incCountEventPanicsRecoveredFn func(),
 ) *processor {
 	processor := &processor{
 		id:            id,
 		streamer:      streamer,
-		metricsHolder: metricsHolder,
-		output:        output,
+		actionMetrics: actionMetrics,
+		router:        router,
 		finalize:      finalizeFn,
 
 		activeCounter: activeCounter,
@@ -92,7 +97,8 @@ func newProcessor(
 
 		metricsValues: make([]string, 0),
 
-		incMaxEventSizeExceeded: incMaxEventSizeExceededFn,
+		incMaxEventSizeExceeded:      incMaxEventSizeExceededFn,
+		incCountEventPanicsRecovered: incCountEventPanicsRecoveredFn,
 	}
 
 	return processor
@@ -105,6 +111,7 @@ func (p *processor) start(params PluginDefaultParams, log *zap.SugaredLogger) {
 			PluginDefaultParams: params,
 			Controller:          p,
 			Logger:              log.Named("action").Named(actionInfo.Type),
+			Index:               i,
 		})
 	}
 
@@ -118,9 +125,9 @@ func (p *processor) process() {
 			return
 		}
 
-		p.activeCounter.Inc()
+		p.activeCounter.Add(1)
 		p.dischargeStream(st)
-		p.activeCounter.Dec()
+		p.activeCounter.Add(-1)
 	}
 }
 
@@ -147,7 +154,7 @@ func (p *processor) processSequence(event *Event) bool {
 		}
 
 		event.stage = eventStageOutput
-		p.output.Out(event)
+		p.router.Out(event)
 	}
 
 	return true
@@ -260,17 +267,72 @@ func (p *processor) tryResetBusy(index int) {
 }
 
 func (p *processor) countEvent(event *Event, actionIndex int, status eventStatus) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.incCountEventPanicsRecovered()
+			var recErr error
+			switch x := r.(type) {
+			case string:
+				recErr = errors.New(x)
+			case error:
+				recErr = x
+			default:
+				recErr = errors.New("unknown panic")
+			}
+			msg := "recovered from panic in processor.countEvent event might have not been accounted in the metric action=%d status=%q labelValues=%v. Recovered error: %s."
+			args := []any{
+				actionIndex, string(status), p.metricsValues, recErr.Error(),
+			}
+			eventBytes := make([]byte, 0)
+			err := event.Root.DecodeBytes(eventBytes)
+			if err != nil {
+				msg += " Couldn't get event bytes: %s"
+				args = append(args, err.Error())
+			} else {
+				msg += " Event: %s"
+				args = append(args, string(eventBytes))
+			}
+			logger.Errorf(msg, args)
+		}
+	}()
+
 	if event.IsTimeoutKind() {
 		return
 	}
-	p.metricsValues = p.metricsHolder.count(event, actionIndex, status, p.metricsValues)
+
+	actionInfo := p.actionInfos[actionIndex]
+	am := p.actionMetrics.get(actionInfo.MetricName)
+
+	if am == nil || (actionInfo.MetricSkipStatus && status == eventStatusReceived) {
+		return
+	}
+
+	p.metricsValues = p.metricsValues[:0]
+	if !actionInfo.MetricSkipStatus {
+		p.metricsValues = append(p.metricsValues, string(status))
+	}
+
+	for _, field := range actionInfo.MetricLabels {
+		val := DefaultFieldValue
+
+		node := event.Root.Dig(field)
+		if node != nil {
+			val = node.AsString()
+		}
+
+		p.metricsValues = append(p.metricsValues, val)
+	}
+
+	am.totalCounter[string(status)].Add(1)
+	am.count.WithLabelValues(p.metricsValues...).Inc()
+	am.size.WithLabelValues(p.metricsValues...).Add(float64(event.Size))
 }
 
 func (p *processor) isMatch(index int, event *Event) bool {
 	info := p.actionInfos[index]
 
 	if info.DoIfChecker != nil {
-		return info.DoIfChecker.Check(event.Root)
+		return info.DoIfChecker.Check(doif.NewEventData(event.Root))
 	}
 
 	conds := info.MatchConditions
@@ -361,8 +423,8 @@ func (p *processor) Propagate(event *Event) {
 	p.processSequence(event)
 }
 
-func (p *processor) IncMaxEventSizeExceeded() {
-	p.incMaxEventSizeExceeded()
+func (p *processor) IncMaxEventSizeExceeded(lvs ...string) {
+	p.incMaxEventSizeExceeded(lvs...)
 }
 
 // Spawn the children of the parent and process in the actions.
@@ -374,7 +436,10 @@ func (p *processor) Spawn(parent *Event, nodes []*insaneJSON.Node) {
 	for _, node := range nodes {
 		// we can't reuse parent event (using insaneJSON.Root{Node: child}
 		// because of nil decoder
-		child := &Event{Root: insaneJSON.Spawn()}
+		child := &Event{
+			Root:       insaneJSON.Spawn(),
+			SourceName: parent.SourceName,
+		}
 		parent.children = append(parent.children, child)
 		child.Root.MutateToNode(node)
 		child.SetChildKind()
@@ -383,7 +448,7 @@ func (p *processor) Spawn(parent *Event, nodes []*insaneJSON.Node) {
 		ok, _ := p.doActions(child)
 		if ok {
 			child.stage = eventStageOutput
-			p.output.Out(child)
+			p.router.Out(child)
 		}
 	}
 

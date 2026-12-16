@@ -1,16 +1,14 @@
 package mask
 
 import (
-	"regexp"
+	"strconv"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/ozontech/file.d/cfg/matchrule"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
-	"github.com/prometheus/client_golang/prometheus"
-	insaneJSON "github.com/vitkovskii/insane-json"
+	"github.com/ozontech/file.d/pipeline/doif"
+	insaneJSON "github.com/ozontech/insane-json"
 	"go.uber.org/zap"
 )
 
@@ -18,21 +16,86 @@ import (
 Mask plugin matches event with regular expression and substitutions successfully matched symbols via asterix symbol.
 You could set regular expressions and submatch groups.
 
-**Example:**
+**Note**: masks are applied only to string or number values.
+
+**Example 1:**
 ```yaml
 pipelines:
   example_pipeline:
     ...
     actions:
     - type: mask
-      metric_subsystem_name: "some_name"
       masks:
-      - mask:
-        re: "\b(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\b"
+      - re: "\b(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\b"
         groups: [1,2,3]
     ...
 ```
 
+Mask plugin can have white and black lists for fields using `process_fields` and `ignore_fields` parameters respectively.
+Elements of `process_fields` and `ignore_fields` lists are json paths (e.g. `message` — field `message` in root,
+`field.subfield` — field `subfield` inside object value of field `field`).
+
+**Note**: `process_fields` and `ignore_fields` cannot be used simultaneously.
+
+**Example 2:**
+```yaml
+pipelines:
+  example_pipeline:
+    ...
+    actions:
+    - type: mask
+      ignore_fields:
+      - trace_id
+      masks:
+      - re: "\b(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\b"
+        groups: [1,2,3]
+    ...
+```
+
+All masks will be applied to all fields in the event except for the `trace_id` field in the root of the event.
+
+**Example 3:**
+```yaml
+pipelines:
+  example_pipeline:
+    ...
+    actions:
+    - type: mask
+      process_fields:
+      - message
+      masks:
+      - re: "\b(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\b"
+        groups: [1,2,3]
+    ...
+```
+
+All masks will be applied only to `message` field in the root of the event.
+
+Also `process_fields` and `ignore_fields` lists can be used on per mask basis. In that case, if a mask has
+non-empty `process_fields` or `ignore_fields` and there is non-empty `process_fields` or `ignore_fields`
+in plugin parameters, mask fields lists will override plugin lists.
+
+**Example 3:**
+```yaml
+pipelines:
+  example_pipeline:
+    ...
+    actions:
+    - type: mask
+      ignore_fields:
+      - trace_id
+      masks:
+      - re: "\b(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\D?(\d{1,4})\b"
+        groups: [1,2,3]
+      - re: "(test)"
+        groups: [1]
+		process_fields:
+		- message
+    ...
+```
+
+The first mask will be applied to all fields in the event except for the `trace_id` field in the root of the event.
+The second mask will be applied only to `message` field in the root of the event.
 }*/
 
 const (
@@ -48,12 +111,26 @@ type Plugin struct {
 	// (data before masked entry, its replacement and data after masked entry)
 	maskBuf []byte
 
-	valueNodes []*insaneJSON.Node
-	logger     *zap.Logger
+	fieldPaths [][]string // list of fields for fast path when only global process fields list is used
 
-	//  plugin metrics
+	fieldMasksRoot *fieldMasksNode // fields lists converted to a tree in [(*Plugin).gatherFieldMasksTree]
+	emptyFMNode    *fieldMasksNode // nil value node for tree traversal
 
-	maskAppliedMetric *prometheus.CounterVec
+	hasProcessOrIgnoreFields  bool   // fast check for process ignore fields lists global or mask-specific
+	hasGlobalIgnoreFields     bool   // fast check for global ignore fields list
+	hasGlobalProcessFields    bool   // fast check for global process fields list
+	hasMaskSpecificFieldsList bool   // fast check for mask-specific ignore or process fields lists
+	hasMasksIgnoreFields      []bool // flags for which masks have ignore fields lists
+	hasMasksProcessFields     []bool // flags for which masks have process fields lists
+	hasMaskSpecificDoIf       bool
+
+	maskApplyCount        []uint64
+	hasMaskSpecificMetric bool
+
+	logger *zap.Logger
+
+	// plugin metrics
+	maskAppliedMetric *metric.CounterVec
 }
 
 // ! config-params
@@ -66,12 +143,34 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
+	// > **Deprecated** currently does nothing.
+	SkipMismatched bool `json:"skip_mismatched" default:"false"` // *
+
+	// > @3@4@5@6
+	// >
 	// > If any mask has been applied then `mask_applied_field` will be set to `mask_applied_value` in the event.
 	MaskAppliedField string `json:"mask_applied_field"` // *
 
 	// > @3@4@5@6
 	// >
 	MaskAppliedValue string `json:"mask_applied_value"` // *
+
+	// > @3@4@5@6
+	// >
+	// > List of the ignored event fields.
+	// > If name of some field contained in this list
+	// > then all nested fields will be ignored (even if they are not listed).
+	IgnoreFields []string `json:"ignore_fields" slice:"true"` // *
+
+	// > @3@4@5@6
+	// >
+	// > List of the processed event fields.
+	// > If name of some field contained in this list
+	// > then all nested fields will be processed (even if they are not listed).
+	// > If ignored fields list is empty and processed fields list is empty
+	// > we consider this as empty ignored fields list (all fields will be processed).
+	// > It is wrong to set non-empty ignored fields list and non-empty processed fields list at the same time.
+	ProcessFields []string `json:"process_fields" slice:"true"` // *
 
 	// > @3@4@5@6
 	// >
@@ -85,58 +184,13 @@ type Config struct {
 	AppliedMetricLabels []string `json:"applied_metric_labels"` // *
 }
 
-type Mask struct {
-	// > @3@4@5@6
-	// >
-	// > List of matching rules to filter out events before checking regular expression for masking.
-	MatchRules matchrule.RuleSets `json:"match_rules"` // *
+type mode int
 
-	// > @3@4@5@6
-	// >
-	// > Regular expression for masking.
-	Re  string `json:"re" default:""` // *
-	Re_ *regexp.Regexp
-
-	// > @3@4@5@6
-	// >
-	// > Groups are numbers of masking groups in expression, zero for mask all expression.
-	Groups []int `json:"groups"` // *
-
-	// > @3@4@5@6
-	// >
-	// > MaxCount limits the number of masked symbols in the masked output, if zero, no limit is set.
-	MaxCount int `json:"max_count"` // *
-
-	// > @3@4@5@6
-	// >
-	// > ReplaceWord, if set, is used instead of asterisks for masking patterns that are of the same length or longer.
-	ReplaceWord string `json:"replace_word"` // *
-
-	// > @3@4@5@6
-	// >
-	// > If the mask has been applied then `applied_field` will be set to `applied_value` in the event.
-	AppliedField string `json:"applied_field"` // *
-
-	// > @3@4@5@6
-	// >
-	// > Value to be set in `applied_field`.
-	AppliedValue string `json:"applied_value"` // *
-
-	// > @3@4@5@6
-	// >
-	// > The metric name of the regular expressions applied.
-	// > The metric name for a mask cannot be the same as metric name for plugin.
-	MetricName string `json:"metric_name"` // *
-
-	// > @3@4@5@6
-	// >
-	// > Lists the event fields to add to the metric. Blank list means no labels.
-	// > Important note: labels metrics are not currently being cleared.
-	MetricLabels []string `json:"metric_labels"` // *
-
-	// mask metric
-	appliedMetric *prometheus.CounterVec
-}
+const (
+	modeMask mode = iota
+	modeReplace
+	modeCut
+)
 
 func init() {
 	fd.DefaultPluginRegistry.RegisterAction(&pipeline.PluginStaticInfo{
@@ -149,107 +203,38 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) makeMetric(ctl *metric.Ctl, name, help string, labels ...string) *prometheus.CounterVec {
-	if name == "" {
-		return nil
-	}
-
-	uniq := make(map[string]struct{})
-	labelNames := make([]string, 0, len(labels))
-	for _, label := range labels {
-		if label == "" {
-			p.logger.Fatal("empty label name")
-		}
-		if _, ok := uniq[label]; ok {
-			p.logger.Fatal("metric labels must be unique")
-		}
-		uniq[label] = struct{}{}
-
-		labelNames = append(labelNames, label)
-	}
-
-	return ctl.RegisterCounter(name, help, labelNames...)
-}
-
-func compileMasks(masks []Mask, logger *zap.Logger) []Mask {
-	for i := range masks {
-		compileMask(&masks[i], logger)
-	}
-	return masks
-}
-
-func compileMask(m *Mask, logger *zap.Logger) {
-	if m.Re == "" && len(m.MatchRules) == 0 {
-		logger.Fatal("mask must have either nonempty regex or ruleset, or both")
-	}
-	if m.Re != "" {
-		logger.Info("compiling", zap.String("re", m.Re), zap.Ints("groups", m.Groups))
-		re, err := regexp.Compile(m.Re)
-		if err != nil {
-			logger.Fatal("error on compiling regexp", zap.String("re", m.Re))
-		}
-		m.Re_ = re
-		m.Groups = verifyGroupNumbers(m.Groups, re.NumSubexp(), logger)
-	}
-	for i, matchRule := range m.MatchRules {
-		if len(matchRule.Rules) == 0 {
-			logger.Fatal("ruleset must contain at least one rule")
-		}
-		for _, rule := range matchRule.Rules {
-			if len(rule.Values) == 0 {
-				logger.Fatal("rule in ruleset must have at least one value")
-			}
-		}
-		m.MatchRules[i].Prepare()
-	}
-}
-
-func isGroupsUnique(groups []int) bool {
-	uniqueGrp := make(map[int]struct{}, len(groups))
-	var exists struct{}
-	for _, g := range groups {
-		if _, isContains := uniqueGrp[g]; isContains {
-			return false
-		}
-		uniqueGrp[g] = exists
-	}
-	return true
-}
-
-func verifyGroupNumbers(groups []int, totalGroups int, logger *zap.Logger) []int {
-	if !isGroupsUnique(groups) {
-		logger.Fatal("groups numbers must be unique", zap.Ints("groups_numbers", groups))
-	}
-
-	if len(groups) > totalGroups {
-		logger.Fatal("there are many groups", zap.Int("groups", len(groups)), zap.Int("total_groups", totalGroups))
-	}
-
-	for _, g := range groups {
-		if g > totalGroups || g < 0 {
-			logger.Fatal("wrong group number", zap.Int("number", g))
-		} else if g == 0 {
-			return []int{0}
-		}
-	}
-	return groups
-}
-
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
 	p.config = *config.(*Config)                            // copy shared config
 	p.config.Masks = append([]Mask(nil), p.config.Masks...) // copy shared masks
 
-	for i := range p.config.Masks {
-		mask := &p.config.Masks[i]
-		if mask.MaxCount > 0 && mask.ReplaceWord != "" {
-			p.logger.Fatal("invalid mask configuration")
-		}
-	}
 	p.maskBuf = make([]byte, 0, params.PipelineSettings.AvgEventSize)
 	p.sourceBuf = make([]byte, 0, params.PipelineSettings.AvgEventSize)
-	p.valueNodes = make([]*insaneJSON.Node, 0)
 	p.logger = params.Logger.Desugar()
 	p.config.Masks = compileMasks(p.config.Masks, p.logger)
+
+	if err := p.gatherFieldPaths(); err != nil {
+		p.logger.Fatal("failed to gather ignore/process fields paths", zap.Error(err))
+	}
+
+	if err := p.gatherFieldMasksTree(); err != nil {
+		p.logger.Fatal("failed to build field masks tree", zap.Error(err))
+	}
+
+	for i := range p.config.Masks {
+		if p.config.Masks[i].MetricName != "" {
+			p.hasMaskSpecificMetric = true
+			p.maskApplyCount = make([]uint64, len(p.config.Masks))
+			break
+		}
+	}
+
+	for i := range p.config.Masks {
+		if p.config.Masks[i].DoIfChecker != nil {
+			p.hasMaskSpecificDoIf = true
+			break
+		}
+	}
+
 	p.registerMetrics(params.MetricCtl)
 }
 
@@ -279,172 +264,219 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 func (p *Plugin) Stop() {
 }
 
-func (p *Plugin) appendMask(mask *Mask, dst, src []byte, begin, end int) ([]byte, int) {
-	runeCounter := utf8.RuneCount(src[begin:end])
-	if mask.ReplaceWord != "" {
-		dst = append(dst, []byte(mask.ReplaceWord)...)
-		return dst, len(src[begin:end]) - len(mask.ReplaceWord)
-	}
-	for j := 0; j < runeCounter; j++ {
-		if mask.MaxCount != 0 && j >= mask.MaxCount {
-			break
-		}
-		dst = append(dst, substitution)
-	}
-	return dst, len(src[begin:end]) - runeCounter
-}
-
-func (p *Plugin) maskSection(mask *Mask, dst, src []byte, begin, end int) ([]byte, int) {
-	dst = append(dst, src[:begin]...)
-
-	dst, offset := p.appendMask(mask, dst, src, begin, end)
-
-	if len(dst)+offset < len(src) {
-		dst = append(dst, src[end:]...)
-	}
-
-	return dst, offset
-}
-
-func (p *Plugin) applyMaskMetric(mask *Mask, event *pipeline.Event) {
-	if mask.appliedMetric == nil {
-		return
-	}
-
-	labelValues := make([]string, 0, len(mask.MetricLabels))
-	for _, labelValuePath := range mask.MetricLabels {
-		value := "not_set"
-		if node := event.Root.Dig(labelValuePath); node != nil {
-			value = strings.Clone(node.AsString())
-		}
-
-		labelValues = append(labelValues, value)
-	}
-
-	mask.appliedMetric.WithLabelValues(labelValues...).Inc()
-
-	if ce := p.logger.Check(zap.DebugLevel, "mask appeared to event"); ce != nil {
-		ce.Write(zap.String("event", event.Root.EncodeToString()))
-	}
-}
-
-// mask value returns masked value and bool answer was buf masked at all.
-func (p *Plugin) maskValue(mask *Mask, value, buf []byte) ([]byte, bool) {
-	buf = append(buf[:0], value...)
-	skip := true
-	for i := range mask.MatchRules {
-		if mask.MatchRules[i].Match(value) {
-			skip = false
-			break
-		}
-	}
-	if skip && len(mask.MatchRules) > 0 {
-		return buf, false
-	}
-
-	if mask.Re == "" {
-		return buf, true
-	}
-
-	indexes := mask.Re_.FindAllSubmatchIndex(value, -1)
-	if len(indexes) == 0 {
-		return buf, false
-	}
-	// special case, groups can be an empty slice,
-	// but the mask is considered as applied for accounting metrics
-	if len(mask.Groups) == 0 {
-		return buf, true
-	}
-
-	buf = buf[:0]
-
-	offset := 0
-	for _, index := range indexes {
-		for _, grp := range mask.Groups {
-			value, offset = p.maskSection(
-				mask,
-				buf,
-				value,
-				index[grp*2]-offset,
-				index[grp*2+1]-offset,
-			)
-		}
-	}
-
-	return value, true
-}
-
-func getValueNodeList(currentNode *insaneJSON.Node, valueNodes []*insaneJSON.Node) []*insaneJSON.Node {
-	switch {
-	case currentNode.IsField():
-		valueNodes = getValueNodeList(currentNode.AsFieldValue(), valueNodes)
-	case currentNode.IsArray():
-		for _, n := range currentNode.AsArray() {
-			valueNodes = getValueNodeList(n, valueNodes)
-		}
-	case currentNode.IsObject():
-		for _, n := range currentNode.AsFields() {
-			valueNodes = getValueNodeList(n, valueNodes)
-		}
-	default:
-		valueNodes = append(valueNodes, currentNode)
-	}
-	return valueNodes
-}
-
 func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
-	root := event.Root.Node
-
-	// apply vars need to check if mask was applied to event data and send metric
-	maskApplied := false
-	locApplied := false
-
-	p.valueNodes = p.valueNodes[:0]
-	p.valueNodes = getValueNodeList(root, p.valueNodes)
-	for _, v := range p.valueNodes {
-		value := v.AsBytes()
-		p.sourceBuf = append(p.sourceBuf[:0], value...)
-		p.maskBuf = append(p.maskBuf[:0], p.sourceBuf...)
+	// check which masks to apply to the event
+	if p.hasMaskSpecificDoIf {
 		for i := range p.config.Masks {
-			mask := &p.config.Masks[i]
-			p.maskBuf, locApplied = p.maskValue(mask, p.sourceBuf, p.maskBuf)
-			p.sourceBuf = append(p.sourceBuf[:0], p.maskBuf...)
-			if !locApplied {
+			if p.config.Masks[i].DoIfChecker != nil {
+				p.config.Masks[i].use = p.config.Masks[i].DoIfChecker.Check(doif.NewEventData(event.Root))
+			}
+		}
+	}
+
+	maskApplied := false
+	if p.hasGlobalProcessFields && !p.hasMaskSpecificFieldsList { // fast path when there are no mask-specific fields
+		for _, fieldPath := range p.fieldPaths {
+			node := event.Root.Dig(fieldPath...)
+			if node == nil {
 				continue
 			}
-			if mask.AppliedField != "" {
-				event.Root.AddFieldNoAlloc(event.Root, mask.AppliedField).MutateToString(mask.AppliedValue)
+			if p.traverseTree(event, node, nil) {
+				maskApplied = true
 			}
-			if mask.MetricName != "" {
-				p.applyMaskMetric(mask, event)
-			}
-
-			maskApplied = true
 		}
-		v.MutateToString(string(p.maskBuf))
+	} else {
+		maskApplied = p.traverseTree(event, event.Root.Node, p.fieldMasksRoot)
 	}
 
-	if p.config.MaskAppliedField != "" && maskApplied {
-		event.Root.AddFieldNoAlloc(event.Root, p.config.MaskAppliedField).MutateToString(p.config.MaskAppliedValue)
-	}
+	if maskApplied {
+		if p.config.MaskAppliedField != "" {
+			event.Root.AddFieldNoAlloc(event.Root, p.config.MaskAppliedField).MutateToString(p.config.MaskAppliedValue)
+		}
+		if p.config.AppliedMetricName != "" {
+			labelValues := make([]string, 0, len(p.config.AppliedMetricLabels))
+			for _, labelValuePath := range p.config.AppliedMetricLabels {
+				value := "not_set"
+				if node := event.Root.Dig(labelValuePath); node != nil {
+					value = strings.Clone(node.AsString())
+				}
 
-	if maskApplied && p.config.AppliedMetricName != "" {
-		labelValues := make([]string, 0, len(p.config.AppliedMetricLabels))
-		for _, labelValuePath := range p.config.AppliedMetricLabels {
-			value := "not_set"
-			if node := event.Root.Dig(labelValuePath); node != nil {
-				value = strings.Clone(node.AsString())
+				labelValues = append(labelValues, value)
 			}
 
-			labelValues = append(labelValues, value)
+			p.maskAppliedMetric.WithLabelValues(labelValues...).Inc()
+
+			if ce := p.logger.Check(zap.DebugLevel, "mask appeared to event"); ce != nil {
+				ce.Write(zap.String("event", event.Root.EncodeToString()))
+			}
 		}
-
-		p.maskAppliedMetric.WithLabelValues(labelValues...).Inc()
-
-		if ce := p.logger.Check(zap.DebugLevel, "mask appeared to event"); ce != nil {
-			ce.Write(zap.String("event", event.Root.EncodeToString()))
+		if p.hasMaskSpecificMetric {
+			for i := range p.config.Masks {
+				delta := p.maskApplyCount[i]
+				if delta == 0 {
+					continue
+				}
+				p.applyMaskMetric(&p.config.Masks[i], event, delta)
+				p.maskApplyCount[i] = 0
+			}
 		}
 	}
 
 	return pipeline.ActionPass
+}
+
+// traverseTree traverses JSON tree in DFS manner and applies masks to its leaves. Masks are applied only to strings
+// and numbers since only these values can have some sensitive data in them, other value types are bool, null.
+//
+// If field mask node is provided, traverses its tree simultaneously with JSON tree. If field mask leaf node is matched
+// with non-leaf JSON node, it is applied to all JSON node subtree.
+// For example:
+//
+// Field mask tree (FM tree):
+//
+//	  a
+//	 / \
+//	b   c
+//
+// JSON tree:
+//
+//	  a
+//	 / \
+//	b   c
+//	   / \
+//	  d   e
+//
+// FM node "b" is matched with JSON node "b", FM node "c" is matched with JSON nodes "c", "d", "e".
+func (p *Plugin) traverseTree(event *pipeline.Event, curNode *insaneJSON.Node, curFmNode *fieldMasksNode) bool {
+	var nextFmNode *fieldMasksNode
+
+	result := false
+
+	shouldCheckFmNode := curFmNode != nil && len(curFmNode.children) > 0
+
+	if !shouldCheckFmNode {
+		nextFmNode = curFmNode
+	}
+
+	switch {
+	case curNode == nil:
+		return false
+	case curNode.IsField():
+		if shouldCheckFmNode {
+			if _fmNode, has := curFmNode.children[curNode.AsString()]; has {
+				// fast path for global ignore fields list when there are no mask-specific fields
+				if _fmNode.globalIgnore && !p.hasMaskSpecificFieldsList {
+					return false
+				}
+				nextFmNode = _fmNode
+			} else {
+				nextFmNode = p.emptyFMNode
+			}
+		}
+		nextNode := curNode.AsFieldValue()
+		return p.traverseTree(event, nextNode, nextFmNode)
+	case curNode.IsArray():
+		for i, nextNode := range curNode.AsArray() {
+			if shouldCheckFmNode {
+				if _fmNode, has := curFmNode.children[strconv.Itoa(i)]; has {
+					nextFmNode = _fmNode
+				} else {
+					nextFmNode = p.emptyFMNode
+				}
+			}
+			if p.traverseTree(event, nextNode, nextFmNode) {
+				result = true
+			}
+		}
+	case curNode.IsObject():
+		for _, nextNode := range curNode.AsFields() {
+			if p.traverseTree(event, nextNode, curFmNode) {
+				result = true
+			}
+		}
+	case curNode.IsString() || curNode.IsNumber():
+		// there is no point in checking other values except for the strings or numbers
+		// since there won't be any sensitive data
+		return p.processMask(event, curNode, curFmNode)
+	default:
+		return false
+	}
+
+	return result
+}
+
+// processMask runs through all masks, checks whether a mask should be applied, applies masks and updates
+// node value if it was changed. All global and mask-specific process/ignore fields lists are considered.
+// Returns flag whether any of the masks was applied (node value might have not been changed).
+func (p *Plugin) processMask(event *pipeline.Event, curNode *insaneJSON.Node, fmNode *fieldMasksNode) bool {
+	locApplied := false
+	maskApplied := false
+	shouldUpdateValue := false
+	value := curNode.AsBytes()
+	if len(value) == 0 { // no need to check empty value
+		return false
+	}
+	p.sourceBuf = p.sourceBuf[:0]
+	for i := range p.config.Masks {
+		if p.hasProcessOrIgnoreFields { // check process/ignore fields lists
+			switch {
+			case p.hasMasksIgnoreFields[i]: // mask-specific ignore fields list
+				if fmNode != nil {
+					if _, has := fmNode.ignoreMasks[i]; has {
+						continue
+					}
+				}
+			case p.hasMasksProcessFields[i]: // mask-specific process fields list
+				if fmNode == nil {
+					continue
+				}
+				if _, has := fmNode.processMasks[i]; !has {
+					continue
+				}
+			case p.hasGlobalIgnoreFields: // global ignroe fields list
+				if fmNode != nil && fmNode.globalIgnore {
+					continue
+				}
+			case p.hasGlobalProcessFields: // global process fields list
+				if fmNode != nil && !fmNode.globalProcess {
+					continue
+				}
+			}
+		}
+		mask := &p.config.Masks[i]
+		if !(mask.use && mask.checkMatchRules(value)) {
+			continue
+		}
+		shouldApplyMask := mask.Re != "" && len(mask.Groups) > 0
+		if shouldApplyMask {
+			if len(p.sourceBuf) == 0 {
+				// copy node value to process in mask only once when required
+				p.sourceBuf = append(p.sourceBuf[:0], value...)
+			}
+			// check value for mask application and apply mask if it matches
+			// maskBuf is used for allocation optimization, we cannot use only sourceBuf
+			// because it might either be less effective or corrupt data
+			p.maskBuf, locApplied = mask.maskValue(p.sourceBuf, p.maskBuf)
+			if !locApplied {
+				continue
+			}
+			// update sourceBuf with maskBuf data to apply next mask on the processed data
+			// e.g. first mask masked some substring and the next mask is applied
+			// on the value with the masked substring
+			p.sourceBuf = append(p.sourceBuf[:0], p.maskBuf...)
+			shouldUpdateValue = true
+		}
+		if mask.AppliedField != "" {
+			event.Root.AddFieldNoAlloc(event.Root, mask.AppliedField).MutateToString(mask.AppliedValue)
+		}
+		if mask.MetricName != "" {
+			p.maskApplyCount[i]++
+		}
+		maskApplied = true
+	}
+	if shouldUpdateValue { // update node value only if the data was masked
+		curNode.MutateToString(string(p.sourceBuf))
+	}
+
+	return maskApplied
 }
