@@ -2,14 +2,18 @@ package file
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ozontech/file.d/cfg/substitution"
 	"github.com/ozontech/file.d/logger"
+	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/test"
+	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -28,6 +32,7 @@ func TestNextSealUpIdx(t *testing.T) {
 		name       string
 		targetFile string
 		files      []string
+		cached     int
 		want       int
 	}{
 		{
@@ -47,6 +52,13 @@ func TestNextSealUpIdx(t *testing.T) {
 			targetFile: targetFile,
 			files:      []string{"filetests/log_-2_06.log", "filetests/log_-3_06.log", "filetests/log_-1_06.log"},
 			want:       1,
+		},
+		{
+			name:       "restart_after_rename_before_index_save",
+			targetFile: "log.log",
+			files:      []string{"log_2_06.log.gz"},
+			cached:     2,
+			want:       3,
 		},
 		{
 			name:       "another_extension",
@@ -79,8 +91,11 @@ func TestNextSealUpIdx(t *testing.T) {
 			dir, file := filepath.Split(dir + tt.targetFile)
 			createDir(t, dir)
 			p := newTestPlugin(t, &Config{TimeLayout: "01"})
+			p.nextIdxByPath = map[string]int{dir + file: tt.cached}
+			matches, err := os.ReadDir(dir)
+			require.NoError(t, err)
 
-			got := p.nextSealUpIdx(&activeFile{dir: dir, name: strings.TrimSuffix(file, extension), ext: extension}, dir+file)
+			got := p.nextSealUpIdx(&activeFile{dir: dir, name: strings.TrimSuffix(file, extension), ext: extension}, dir+file, matches)
 			require.Equal(t, tt.want, got)
 		})
 	}
@@ -220,4 +235,46 @@ func TestStart(t *testing.T) {
 		}
 	}
 	p2.Stop()
+}
+
+func TestBuildTargetPath(t *testing.T) {
+	p := newTestPlugin(t, &Config{
+		TimeField_: []string{"ts"},
+		TimeLayout: time.DateOnly,
+	})
+
+	root, err := insaneJSON.DecodeString(`{"ts":"2026-01-02","host":"api","port":8080}`)
+	require.NoError(t, err)
+	event := &pipeline.Event{Root: root}
+
+	tests := []struct {
+		name,
+		pattern,
+		want string
+	}{
+		{
+			name:    "date_and_host",
+			pattern: "%y/%m/%d/${host}/app.log",
+			want:    "2026/01/02/api/app.log",
+		},
+		{
+			name:    "numeric_field",
+			pattern: "${host}_${port}.log",
+			want:    "api_8080.log",
+		},
+		{
+			name:    "missing_field",
+			pattern: "logs/${missing}/app.log",
+			want:    "logs/app.log",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops, err := substitution.ParseSubstitution(tt.pattern, nil, p.logger.Desugar())
+			require.NoError(t, err)
+
+			got := p.buildTargetPath(nil, ops, event)
+			require.Equal(t, tt.want, string(got))
+		})
+	}
 }

@@ -74,6 +74,9 @@ type Job struct {
 	curOffset    int64  // offset to not call Seek() everytime
 	tail         []byte // some data of a new line read by worker, to not seek backwards to read from line start
 
+	// compressed stream reading state
+	compressedOffset int64
+
 	ignoreEventsLE uint64 // events with seq id less or equal than this should be ignored in terms offset commitment
 	lastEventSeq   uint64
 	eofReadInfo    eofInfo // timestamp of last EOF event
@@ -91,14 +94,13 @@ type Job struct {
 }
 
 func (j *Job) seek(offset int64, whence int, hint string) (n int64) {
-	var err error
-	if !j.isCompressed {
-		n, err = j.file.Seek(offset, whence)
-		if err != nil {
-			logger.Infof("file seek error hint=%s, name=%s, err=%s", hint, j.filename, err.Error())
-		}
-	} else {
-		n = 0
+	if j.isCompressed {
+		return 0
+	}
+
+	n, err := j.file.Seek(offset, whence)
+	if err != nil {
+		logger.Infof("file seek error hint=%s, name=%s, err=%s", hint, j.filename, err.Error())
 	}
 	j.curOffset = n
 
@@ -674,7 +676,8 @@ func (jp *jobProvider) truncateJob(job *Job) {
 
 	job.ignoreEventsLE = job.lastEventSeq
 
-	job.seek(0, io.SeekStart, "truncation")
+	job.compressedOffset = 0
+	job.curOffset = job.seek(0, io.SeekStart, "truncation")
 
 	for _, strOff := range job.offsets {
 		job.offsets.Set(strOff.Stream, 0)

@@ -119,6 +119,14 @@ Job maintenance `fstat` tracked files to detect if new portion of data have been
 
 <br>
 
+**`compressed_read_mode`** *`string`* *`default=rewind`* *`options=rewind|stream`* 
+
+Compressed files reading mode.
+*  `rewind` – re-reads the whole compressed file from the beginning on every resume
+*  `stream` – continues from the boundary of the last complete compressed member, so the file isn't re-read. Zstd and LZ4 use only `rewind`!
+
+<br>
+
 **`remove_after`** *`cfg.Duration`* *`default=0`* 
 
 After reaching EOF, the number of seconds to wait before removing the file, unless new data is written.

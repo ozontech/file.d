@@ -1,6 +1,7 @@
 package file
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"math"
@@ -65,6 +66,7 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 		sourceName := job.filename
 		skipLine := job.shouldSkip.Load()
 		lastOffset := job.curOffset
+		compressedOffset := job.compressedOffset
 
 		// copying is required due to sending to the `controller.In` to avoid a race
 		// see [TestParallelOffsetsGetSet]
@@ -79,7 +81,6 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			logger.Panicf("job is done, why worker should work?")
 		}
 
-		isEOFReached := false
 		readTotal := int64(0)
 		scanned := int64(0)
 
@@ -100,7 +101,21 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			}
 		}
 
-		if job.isCompressed {
+		var reader io.Reader = file
+		var stream *gzipStream
+		if job.mimeType == mimeTypeGzip && jobProvider.config.CompressedReadMode_ == compressedReadModeStream {
+			stat, err := file.Stat()
+			if err != nil {
+				logger.Fatalf("file %d:%s stat error: %s", sourceID, sourceName, err)
+			}
+
+			stream = &gzipStream{
+				file: file,
+				pos:  compressedOffset,
+				size: stat.Size(),
+			}
+			reader = stream
+		} else if job.isCompressed {
 			if isFileBeingWritten(file.Name()) {
 				logger.Error("cannot process incomplete file. write in progress", zap.String("filename", file.Name()))
 				jobProvider.doneJob(job)
@@ -114,29 +129,26 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			}
 			job.tail = job.tail[:0]
 			lastOffset = 0
+
+			switch job.mimeType {
+			case mimeTypeLz4:
+				reader = lz4.NewReader(file)
+			case mimeTypeGzip:
+				gzipReader, err := gzip.NewReader(file)
+				if err != nil {
+					logger.Fatalf("can't create gzip reader for %s: %s", file.Name(), err)
+				}
+				reader = gzipReader
+			case mimeTypeZstd:
+				zstdReader, err := zstd.NewReader(file)
+				if err != nil {
+					logger.Fatalf("can't create zstd reader for %s: %s", file.Name(), err)
+				}
+				reader = zstdReader
+			}
 		}
 
-		var reader io.Reader
-		switch job.mimeType {
-		case mimeTypeLz4:
-			reader = lz4.NewReader(file)
-		case mimeTypeGzip:
-			gzipReader, err := gzip.NewReader(file)
-			if err != nil {
-				logger.Fatalf("can't create gzip reader for %s: %s", file.Name(), err)
-			}
-			reader = gzipReader
-		case mimeTypeZstd:
-			zstdReader, err := zstd.NewReader(file)
-			if err != nil {
-				logger.Fatalf("can't create zstd reader for %s: %s", file.Name(), err)
-			}
-			reader = zstdReader
-		default:
-			reader = file
-		}
-
-		if job.isCompressed && len(offsets) > 0 {
+		if job.isCompressed && stream == nil && len(offsets) > 0 {
 			// skip processed lines cause we cannot use fseek on a compressed file
 			minOffset := int64(math.MaxInt64)
 			for _, offset := range offsets {
@@ -163,11 +175,9 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			if err != nil {
 				if (!job.isCompressed && err == io.EOF) || n == 0 {
 					// cause lz4reader can return EOF and n > 0
-					isEOFReached = true
 					break
 				}
 				if !(job.isCompressed && (err == io.EOF || err == io.ErrUnexpectedEOF)) {
-					// except EOF-errors on compressed file
 					logger.Fatalf("file %d:%s read error, %s read=%d", sourceID, sourceName, err.Error(), n)
 				}
 			}
@@ -228,17 +238,16 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 
 		// tail of read is in accumBuf, save it
 		job.tail = append(job.tail[:0], accumBuf...)
+		job.mu.Lock()
 		job.curOffset += readTotal
+		if stream != nil {
+			job.compressedOffset = stream.pos
+		}
+		job.mu.Unlock()
 
-		// check if file was truncated.
-		if isEOFReached {
-			err := w.processEOF(file, job, jobProvider, lastOffset+readTotal)
-			if err != nil {
-				logger.Fatalf("file %d:%s stat error: %s", sourceID, sourceName, err.Error())
-			}
-		} else {
-			// put job in the end of queue.
-			jobProvider.continueJob(job)
+		err := w.processEOF(file, job, jobProvider, lastOffset+readTotal, stream)
+		if err != nil {
+			logger.Fatalf("file %d:%s stat error: %s", sourceID, sourceName, err.Error())
 		}
 	}
 }
@@ -288,30 +297,34 @@ func isFileBeingWritten(filePath string) bool {
 	return false
 }
 
-func (w *worker) processEOF(file *os.File, job *Job, jobProvider *jobProvider, totalOffset int64) error {
-	stat, err := file.Stat()
-	if err != nil {
-		return err
-	}
+func (w *worker) processEOF(file *os.File, job *Job, jobProvider *jobProvider, totalOffset int64, stream *gzipStream) error {
+	if stream != nil {
+		job.eofReadInfo.setSize(stream.size)
+	} else {
+		stat, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		job.eofReadInfo.setSize(stat.Size())
 
-	job.eofReadInfo.setSize(stat.Size())
-
-	if !job.isCompressed {
-		// files truncated from time to time, after logs from file was processed.
-		// Position > stat.Size() means that data was truncated and
-		// caret pointer must be moved to start of file.
-		if totalOffset > stat.Size() {
-			jobProvider.truncateJob(job)
+		if !job.isCompressed {
+			// files truncated from time to time, after logs from file was processed.
+			// Position > stat.Size() means that data was truncated and
+			// caret pointer must be moved to start of file.
+			if totalOffset > stat.Size() {
+				jobProvider.truncateJob(job)
+			}
 		}
 	}
-	// Mark job as done till new lines has appeared.
-	jobProvider.doneJob(job)
 
 	if job.eofReadInfo.getUnixNanoTimestamp() == 0 || job.eofReadInfo.getOffset() != totalOffset {
 		// store info about event of end of file
 		job.eofReadInfo.setUnixNanoTimestamp(xtime.GetInaccurateUnixNano())
 		job.eofReadInfo.setOffset(totalOffset)
 	}
+
+	// Mark job as done till new lines has appeared.
+	jobProvider.doneJob(job)
 
 	return nil
 }
@@ -385,6 +398,51 @@ func (m metaInformation) GetCacheKey() uint64 {
 		m.symlink,
 		strconv.FormatUint(m.inode, 10),
 	)
+}
+
+type gzipStream struct {
+	file io.ReaderAt
+	pos  int64
+	size int64 // file size at the start of this pass
+
+	br    bufio.Reader
+	gz    gzip.Reader
+	batch bytes.Buffer
+}
+
+func (s *gzipStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	for s.batch.Len() == 0 {
+		if s.pos >= s.size {
+			return 0, io.EOF
+		}
+
+		src := io.NewSectionReader(s.file, s.pos, s.size-s.pos)
+		s.br.Reset(src)
+		if err := s.gz.Reset(&s.br); err != nil {
+			return 0, err
+		}
+		s.gz.Multistream(false)
+
+		if _, err := s.batch.ReadFrom(&s.gz); err != nil {
+			s.batch.Reset()
+			return 0, err
+		}
+
+		bytesRead, err := src.Seek(0, io.SeekCurrent)
+		if err != nil {
+			s.batch.Reset()
+			return 0, err
+		}
+
+		// Exclude bytes buffered from subsequent gzip members.
+		s.pos += bytesRead - int64(s.br.Buffered())
+	}
+
+	return s.batch.Read(p)
 }
 
 /*{ meta-params

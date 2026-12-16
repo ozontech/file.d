@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -40,8 +41,8 @@ type Plugin struct {
 	compressorPool sync.Pool
 	openFiles      map[string]*activeFile
 	nextIdxByPath  map[string]int
-	sealIdxFile    string // file with the next sealUp index per target path
-	staticPath     string // staticPath is target_file if it has no dynamic fields
+	sealIdxFile    string // stores the next file index for each target path
+	staticPath     string // empty when the path depends on event fields or dates
 
 	sealUpTickerDone chan struct{} // closed when sealUpTicker goroutine returns
 	SealUpCallback   func(string)
@@ -51,12 +52,9 @@ type Plugin struct {
 
 type activeFile struct {
 	file *os.File
-	name string
+	name string // base name without the extension
 	dir  string // dir + slash
 	ext  string // dot + ext + compression suffix when enabled
-
-	compressor             compressor
-	compressorReceivedData bool // true after the compressor accepts data, even if the file is still empty
 
 	sealUpAt  time.Time // when the file is sealed up
 	sealUpIdx int       // index in the name of the next sealed file
@@ -64,7 +62,7 @@ type activeFile struct {
 	mu sync.Mutex
 }
 
-type data struct {
+type workerState struct {
 	outBuf       []byte
 	pathOps      []substitution.SubstitutionOp
 	pathBuf      []byte
@@ -231,11 +229,6 @@ func (p *Plugin) Stop() {
 	<-p.sealUpTickerDone
 
 	for _, active := range p.openFiles {
-		if active.compressor != nil && active.compressorReceivedData {
-			if err := active.compressor.Close(); err != nil {
-				p.logger.Errorf("can't finalize %s compressor for %s on stop: %s", p.config.Compression, active.file.Name(), err)
-			}
-		}
 		if err := active.file.Close(); err != nil {
 			p.logger.Errorf("can't close file %s on stop: %s", active.file.Name(), err)
 		}
@@ -249,50 +242,50 @@ func (p *Plugin) Out(event *pipeline.Event) {
 // out writes the batch: into the single file or grouped by paths build from events.
 func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) {
 	if *workerData == nil {
-		d := &data{outBuf: make([]byte, 0, p.config.BatchSize_*p.avgEventSize)}
+		state := &workerState{outBuf: make([]byte, 0, p.config.BatchSize_*p.avgEventSize)}
 		if p.staticPath == "" {
-			d.pathOps, _ = substitution.ParseSubstitution(p.config.TargetFile, nil, p.logger.Desugar())
-			d.pathBuf = make([]byte, 0, len(p.config.TargetFile))
-			d.eventsByPath = make(map[string]*[]*pipeline.Event)
+			state.pathOps, _ = substitution.ParseSubstitution(p.config.TargetFile, nil, p.logger.Desugar())
+			state.pathBuf = make([]byte, 0, len(p.config.TargetFile))
+			state.eventsByPath = make(map[string]*[]*pipeline.Event)
 		}
-		*workerData = d
+		*workerData = state
 	}
-	data := (*workerData).(*data)
+	state := (*workerData).(*workerState)
 
 	// large batch can grow outBuf a lot, don't keep it
-	if cap(data.outBuf) > p.config.BatchSize_*p.avgEventSize {
-		data.outBuf = make([]byte, 0, p.config.BatchSize_*p.avgEventSize)
+	if cap(state.outBuf) > p.config.BatchSize_*p.avgEventSize {
+		state.outBuf = make([]byte, 0, p.config.BatchSize_*p.avgEventSize)
 	}
 
 	if p.staticPath != "" {
-		outBuf := data.outBuf[:0]
+		outBuf := state.outBuf[:0]
 		batch.ForEach(func(event *pipeline.Event) {
 			outBuf, _ = event.Encode(outBuf)
 			outBuf = append(outBuf, byte('\n'))
 		})
-		data.outBuf = outBuf
+		state.outBuf = outBuf
 		p.write(p.staticPath, outBuf)
 		return
 	}
 
 	// groups events by paths
 	batch.ForEach(func(event *pipeline.Event) {
-		data.pathBuf = p.buildTargetPath(data.pathBuf[:0], data.pathOps, event)
-		if events, ok := data.eventsByPath[string(data.pathBuf)]; ok {
+		state.pathBuf = p.buildTargetPath(state.pathBuf[:0], state.pathOps, event)
+		if events, ok := state.eventsByPath[string(state.pathBuf)]; ok {
 			*events = append(*events, event)
 			return
 		}
-		data.eventsByPath[string(data.pathBuf)] = &[]*pipeline.Event{event}
+		state.eventsByPath[string(state.pathBuf)] = &[]*pipeline.Event{event}
 	})
-	defer clear(data.eventsByPath)
+	defer clear(state.eventsByPath)
 
-	for path, events := range data.eventsByPath {
-		outBuf := data.outBuf[:0]
+	for path, events := range state.eventsByPath {
+		outBuf := state.outBuf[:0]
 		for _, event := range *events {
 			outBuf, _ = event.Encode(outBuf)
 			outBuf = append(outBuf, byte('\n'))
 		}
-		data.outBuf = outBuf
+		state.outBuf = outBuf
 		p.write(path, outBuf)
 	}
 }
@@ -314,7 +307,7 @@ func (p *Plugin) fileSealUpTicker(ctx context.Context) {
 func (p *Plugin) write(path string, data []byte) {
 	p.mu.RLock()
 	if active, ok := p.openFiles[path]; ok {
-		if err := active.write(data); err != nil {
+		if err := p.appendToFile(active, data); err != nil {
 			p.onWriteError(active, err)
 		}
 		p.mu.RUnlock()
@@ -329,26 +322,47 @@ func (p *Plugin) write(path string, data []byte) {
 		active = p.openActive(path)
 		p.openFiles[path] = active
 	}
-	if err := active.write(data); err != nil {
+	if err := p.appendToFile(active, data); err != nil {
 		p.onWriteError(active, err)
 	}
 }
 
-func (a *activeFile) write(data []byte) error {
-	if a.compressor == nil {
-		_, err := a.file.Write(data)
+func (p *Plugin) appendToFile(active *activeFile, data []byte) error {
+	if p.config.Compression == "none" {
+		_, err := active.file.Write(data)
 		return err
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	active.mu.Lock()
+	defer active.mu.Unlock()
 
-	n, err := a.compressor.Write(data)
-	if err == nil && n > 0 {
-		a.compressorReceivedData = true
+	size, err := active.file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
 	}
 
-	return err
+	c, err := p.getCompressor(active.file)
+	if err != nil {
+		return err
+	}
+	defer p.compressorPool.Put(c)
+
+	if _, err := c.Write(data); err != nil {
+		return active.rollbackWrite(c, size, err)
+	}
+	if err := c.Close(); err != nil {
+		return active.rollbackWrite(c, size, err)
+	}
+
+	return nil
+}
+
+func (a *activeFile) rollbackWrite(c compressor, size int64, writeErr error) error {
+	c.Reset(a.file)
+	if err := a.file.Truncate(size); err != nil {
+		return errors.Join(writeErr, err)
+	}
+	return writeErr
 }
 
 func (p *Plugin) openActive(targetPath string) *activeFile {
@@ -365,7 +379,11 @@ func (p *Plugin) openActive(targetPath string) *activeFile {
 		p.logger.Fatalf("can't create target dir %s: %s", active.dir, err)
 	}
 
-	active.sealUpIdx = p.nextSealUpIdx(active, targetPath)
+	matches, err := os.ReadDir(active.dir)
+	if err != nil {
+		p.logger.Panic(err)
+	}
+	active.sealUpIdx = p.nextSealUpIdx(active, targetPath, matches)
 
 	switch p.config.Compression {
 	case "gzip":
@@ -376,38 +394,31 @@ func (p *Plugin) openActive(targetPath string) *activeFile {
 		active.ext += ".lz4"
 	}
 
-	// reuse a current file after restart
+	// the last batch may be incomplete after a restart. Seal previous files before writing
+	initialIdx := active.sealUpIdx
 	suffix := fileNameSeparator + active.name + active.ext
-	matches, err := os.ReadDir(active.dir)
-	if err != nil {
-		p.logger.Panic(err)
-	}
-
 	for _, match := range matches {
-		if !strings.HasSuffix(match.Name(), suffix) {
+		if match.IsDir() {
 			continue
 		}
-		ts, err := strconv.ParseInt(strings.TrimSuffix(match.Name(), suffix), 10, 64)
-		if err != nil {
+		ts, ok := strings.CutSuffix(match.Name(), suffix)
+		if !ok {
+			continue
+		}
+		if _, err := strconv.ParseInt(ts, 10, 64); err != nil {
 			// skip other files that match the same suffix to avoid panic when parsing ts
 			continue
 		}
-
-		current := filepath.Join(active.dir, match.Name())
-		file, err := os.OpenFile(current, os.O_CREATE|os.O_APPEND|os.O_RDWR, os.FileMode(p.config.FileMode_))
+		info, err := match.Info()
 		if err != nil {
-			p.logger.Panicf("can't create file %s: %s", current, err)
+			p.logger.Panicf("can't get info about file %s: %s", filepath.Join(active.dir, match.Name()), err)
 		}
+		p.sealUpFile(time.Now(), active, info)
+	}
 
-		active.compressor, err = p.getCompressor(file)
-		if err != nil {
-			_ = file.Close()
-			p.logger.Panicf("can't create compression writer for %s: %s", file.Name(), err)
-		}
-		active.file = file
-		active.sealUpAt = time.Unix(ts, 0).Add(p.config.RetentionInterval_)
-
-		return active
+	if active.sealUpIdx != initialIdx {
+		p.nextIdxByPath[targetPath] = active.sealUpIdx
+		p.saveSealIdx()
 	}
 
 	p.createNew(active, time.Now())
@@ -421,13 +432,7 @@ func (p *Plugin) createNew(active *activeFile, now time.Time) {
 		p.logger.Panicf("can't create file %s: %s", filePath, err)
 	}
 
-	active.compressor, err = p.getCompressor(file)
-	if err != nil {
-		_ = file.Close()
-		p.logger.Panicf("can't create compression writer for %s: %s", filePath, err)
-	}
 	active.file = file
-	active.compressorReceivedData = false
 	active.sealUpAt = now.Add(p.config.RetentionInterval_)
 }
 
@@ -444,25 +449,13 @@ func (p *Plugin) sealUpExpired(now time.Time) time.Duration {
 			continue
 		}
 
-		sealed := p.sealUpFile(now, active)
+		info, err := active.file.Stat()
+		if err != nil {
+			p.logger.Panicf("can't get info about file %s: %s", active.file.Name(), err)
+		}
+		sealed := p.sealUpFile(now, active, info)
 
 		if p.staticPath == "" {
-			if !sealed {
-				// empty file with dynamic path, so close and remove it, a new one is opened on the next write
-				name := active.file.Name()
-				if active.compressor != nil {
-					if err := active.compressor.Close(); err != nil {
-						p.logger.Panicf("can't finish compressed file %s: %s", name, err)
-					}
-					p.compressorPool.Put(active.compressor)
-				}
-				if err := active.file.Close(); err != nil {
-					p.logger.Panicf("can't close empty file %s: %s", name, err)
-				}
-				if err := os.Remove(name); err != nil {
-					p.logger.Panicf("can't remove empty file %s: %s", name, err)
-				}
-			}
 			p.nextIdxByPath[path] = active.sealUpIdx
 			idxChanged = true
 			delete(p.openFiles, path)
@@ -488,57 +481,43 @@ func (p *Plugin) sealUpExpired(now time.Time) time.Duration {
 }
 
 // sealUpFile closes and renames the file: app.log -> app_<idx>_<time>.log, returns false for an empty file.
-func (p *Plugin) sealUpFile(now time.Time, active *activeFile) bool {
-	info, err := active.file.Stat()
-	if err != nil {
-		p.logger.Panicf("can't get info about file %s: %s", active.file.Name(), err)
+func (p *Plugin) sealUpFile(now time.Time, active *activeFile, info os.FileInfo) bool {
+	if active.file != nil {
+		if info.Size() == 0 && p.staticPath != "" {
+			return false
+		}
+		if err := active.file.Close(); err != nil {
+			p.logger.Panicf("can't close file %s: %s", active.file.Name(), err)
+		}
+
 	}
-	if info.Size() == 0 && !active.compressorReceivedData {
+
+	oldPath := filepath.Join(active.dir, info.Name())
+	if info.Size() == 0 {
+		if err := os.Remove(oldPath); err != nil {
+			p.logger.Panicf("can't remove empty file %s: %s", oldPath, err)
+		}
 		return false
 	}
 
-	if active.compressor != nil {
-		if err := active.compressor.Close(); err != nil {
-			p.logger.Panicf("can't finish compressed file %s: %s", active.file.Name(), err)
-		}
-		p.compressorPool.Put(active.compressor)
-		active.compressor = nil
-	}
-
-	oldPath := active.file.Name()
-	if err := active.file.Close(); err != nil {
-		p.logger.Panicf("can't close file %s: %s", active.file.Name(), err)
-	}
-
-	name := fmt.Sprintf("%s%s%d%s%s%s", active.name, fileNameSeparator, active.sealUpIdx, fileNameSeparator, now.Format(p.config.TimeLayout), active.ext)
-	newFilePath := filepath.Join(active.dir, name)
-	if err := os.Rename(oldPath, newFilePath); err != nil {
-		p.logger.Panicf("can't rename %s to %s: %s", oldPath, newFilePath, err)
+	sealedName := fmt.Sprintf("%s%s%d%s%s%s", active.name, fileNameSeparator, active.sealUpIdx, fileNameSeparator, now.Format(p.config.TimeLayout), active.ext)
+	sealedPath := filepath.Join(active.dir, sealedName)
+	if err := os.Rename(oldPath, sealedPath); err != nil {
+		p.logger.Panicf("can't rename %s to %s: %s", oldPath, sealedPath, err)
 	}
 	active.sealUpIdx++
 
-	p.logger.Infof("sealing file, newFilePath=%s", newFilePath)
+	p.logger.Infof("sealing file, newFilePath=%s", sealedPath)
 
 	if p.SealUpCallback != nil {
-		go p.SealUpCallback(newFilePath)
+		go p.SealUpCallback(sealedPath)
 	}
 
 	return true
 }
 
 // nextSealUpIdx returns the index for the next sealed file.
-func (p *Plugin) nextSealUpIdx(active *activeFile, targetPath string) int {
-	// rotated file may already be gone, moved or removed after seal, so the index
-	// can't be recovered from the directory, reuse the cached one.
-	if idx, ok := p.nextIdxByPath[targetPath]; ok {
-		return idx
-	}
-
-	matches, err := os.ReadDir(active.dir)
-	if err != nil {
-		p.logger.Panic(err)
-	}
-
+func (p *Plugin) nextSealUpIdx(active *activeFile, targetPath string, matches []os.DirEntry) int {
 	prefix := active.name + fileNameSeparator
 	idx := 0
 	for _, match := range matches {
@@ -557,7 +536,7 @@ func (p *Plugin) nextSealUpIdx(active *activeFile, targetPath string) int {
 		}
 	}
 
-	return idx + 1
+	return max(p.nextIdxByPath[targetPath], idx+1)
 }
 
 var dateLayouts = map[byte]string{'y': "2006", 'm': "01", 'd': "02"}
@@ -570,10 +549,11 @@ func (p *Plugin) buildTargetPath(dst []byte, pathOps []substitution.Substitution
 		case substitution.SubstitutionOpKindRaw:
 			raw := op.Data[0]
 			if ts.IsZero() && strings.Contains(raw, "%") {
-				ts = time.Now()
 				node := event.Root.Dig(p.config.TimeField_...).AsString()
 				if parsed, err := time.Parse(p.config.TimeLayout, node); err == nil {
 					ts = parsed
+				} else {
+					ts = time.Now()
 				}
 			}
 			if len(dst) > 0 && dst[len(dst)-1] == '/' && strings.HasPrefix(raw, "/") {

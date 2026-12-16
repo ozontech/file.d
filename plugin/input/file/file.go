@@ -69,6 +69,14 @@ const (
 	offsetsOpReset                     // * `reset` – resets an offset to the beginning of the file
 )
 
+type compressedReadMode int
+
+const (
+	// ! "compressedReadMode" #1 /`([a-z]+)`/
+	compressedReadModeRewind compressedReadMode = iota // * `rewind` – re-reads the whole compressed file from the beginning on every resume
+	compressedReadModeStream                           // * `stream` – continues from the boundary of the last complete compressed member, so the file isn't re-read. Zstd and LZ4 use only `rewind`!
+)
+
 type Paths struct {
 	Include []string `json:"include"`
 	Exclude []string `json:"exclude"`
@@ -150,6 +158,13 @@ type Config struct {
 	// > @maintenance
 	MaintenanceInterval  cfg.Duration `json:"maintenance_interval" default:"10s" parse:"duration"` // *
 	MaintenanceInterval_ time.Duration
+
+	// > @3@4@5@6
+	// >
+	// > Compressed files reading mode.
+	// > @compressedReadMode|comment-list
+	CompressedReadMode  string `json:"compressed_read_mode" default:"rewind" options:"rewind|stream"` // *
+	CompressedReadMode_ compressedReadMode
 
 	// > @3@4@5@6
 	// >
