@@ -16,8 +16,6 @@ import (
 
 func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 	capacity := pipeline.DefaultCapacity
-	antispamThreshold := pipeline.DefaultAntispamThreshold
-	var antispamExceptions antispam.Exceptions
 	sourceNameMetaField := pipeline.DefaultSourceNameMetaField
 	avgInputEventSize := pipeline.DefaultAvgInputEventSize
 	maxInputEventSize := pipeline.DefaultMaxInputEventSize
@@ -29,9 +27,17 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 	decoderParams := make(map[string]any)
 	isStrict := pipeline.DefaultIsStrict
 	eventTimeout := pipeline.DefaultEventTimeout
-	metricHoldDuration := pipeline.DefaultMetricHoldDuration
 	metaCacheSize := pipeline.DefaultMetaCacheSize
 	pool := ""
+
+	antispamThreshold := pipeline.DefaultAntispamThreshold
+	antispamMaintenanceInterval := pipeline.DefaultMaintenanceInterval
+	var antispamExceptions antispam.Exceptions
+	var antispamRules antispam.Rules
+	var antispamSampler *antispam.Sampler
+
+	metricHoldDuration := pipeline.DefaultMetricHoldDuration
+	metricMaxLabelValueLength := pipeline.DefaultMetricMaxLabelValueLength
 
 	if settings != nil {
 		val := settings.Get("capacity").MustInt()
@@ -87,13 +93,6 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 			eventTimeout = i
 		}
 
-		antispamThreshold = settings.Get("antispam_threshold").MustInt()
-		antispamThreshold *= int(maintenanceInterval / time.Second)
-		if antispamThreshold < 0 {
-			logger.Warn("negative antispam_threshold value, antispam disabled")
-			antispamThreshold = 0
-		}
-
 		var err error
 		antispamExceptions, err = extractAntispamExceptions(settings)
 		if err != nil {
@@ -101,10 +100,50 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 		}
 		antispamExceptions.Prepare()
 
+		antispamSettings := settings.Get("antispam")
+		str = antispamSettings.Get("maintenance_interval").MustString()
+		if str != "" {
+			i, err := time.ParseDuration(str)
+			if err != nil {
+				logger.Fatalf("can't parse antispam maintenance interval: %s", err.Error())
+			}
+			antispamMaintenanceInterval = i
+		}
+
+		antispamThreshold = antispamSettings.Get("threshold").MustInt(pipeline.DefaultAntispamThreshold)
+		if mp, _ := antispamSettings.Map(); mp == nil {
+			antispamThreshold = settings.Get("antispam_threshold").MustInt(pipeline.DefaultAntispamThreshold)
+		}
+		if antispamThreshold < pipeline.DefaultAntispamThreshold {
+			logger.Warn("invalid antispam_threshold value, antispam disabled")
+			antispamThreshold = pipeline.DefaultAntispamThreshold
+		}
+		if antispamThreshold != pipeline.DefaultAntispamThreshold {
+			antispamThreshold *= int(antispamMaintenanceInterval / time.Second)
+		}
+
+		antispamRules, err = extractAntispamRules(antispamSettings, antispamMaintenanceInterval)
+		if err != nil {
+			logger.Fatalf("extract antispam rules: %s", err)
+		}
+
+		antispamSampler, err = extractAntispamSampler(antispamSettings)
+		if err != nil {
+			logger.Fatalf("extract antispam sampler: %s", err)
+		}
+
 		sourceNameMetaField = settings.Get("source_name_meta_field").MustString()
 		isStrict = settings.Get("is_strict").MustBool()
 
-		str = settings.Get("metric_hold_duration").MustString()
+		if str := settings.Get("pool").MustString(); str != "" {
+			pool = str
+		}
+
+		metrics := settings.Get("metrics")
+		str = metrics.Get("hold_duration").MustString()
+		if str == "" {
+			str = settings.Get("metric_hold_duration").MustString()
+		}
 		if str != "" {
 			i, err := time.ParseDuration(str)
 			if err != nil {
@@ -113,8 +152,10 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 			metricHoldDuration = i
 		}
 
-		if str := settings.Get("pool").MustString(); str != "" {
-			pool = str
+		metricMaxLabelValueLength = metrics.Get("max_label_value_length").MustInt()
+		if metricMaxLabelValueLength < 0 {
+			logger.Warn("negative max_label_value_length value, metric label truncation is disabled")
+			metricMaxLabelValueLength = 0
 		}
 	}
 
@@ -127,15 +168,23 @@ func extractPipelineParams(settings *simplejson.Json) *pipeline.Settings {
 		MaxEventSize:            maxInputEventSize,
 		CutOffEventByLimit:      cutOffEventByLimit,
 		CutOffEventByLimitField: cutOffEventByLimitField,
-		AntispamThreshold:       antispamThreshold,
-		AntispamExceptions:      antispamExceptions,
-		SourceNameMetaField:     sourceNameMetaField,
-		MaintenanceInterval:     maintenanceInterval,
-		EventTimeout:            eventTimeout,
-		StreamField:             streamField,
-		IsStrict:                isStrict,
-		MetricHoldDuration:      metricHoldDuration,
-		Pool:                    pipeline.PoolType(pool),
+		Antispam: pipeline.AntispamSettings{
+			Threshold:           antispamThreshold,
+			Rules:               antispamRules,
+			Exceptions:          antispamExceptions,
+			MaintenanceInterval: antispamMaintenanceInterval,
+			Sampler:             antispamSampler,
+		},
+		SourceNameMetaField: sourceNameMetaField,
+		MaintenanceInterval: maintenanceInterval,
+		EventTimeout:        eventTimeout,
+		StreamField:         streamField,
+		IsStrict:            isStrict,
+		Pool:                pipeline.PoolType(pool),
+		Metric: &pipeline.MetricSettings{
+			HoldDuration:        metricHoldDuration,
+			MaxLabelValueLength: metricMaxLabelValueLength,
+		},
 	}
 }
 
@@ -154,6 +203,91 @@ func extractAntispamExceptions(settings *simplejson.Json) (antispam.Exceptions, 
 	}
 
 	return exceptions, nil
+}
+
+func extractAntispamRules(settings *simplejson.Json, antispamMaintenanceInterval time.Duration) (antispam.Rules, error) {
+	rulesJSON := settings.Get("rules")
+	rulesRaw := rulesJSON.MustArray()
+	if len(rulesRaw) == 0 {
+		return nil, nil
+	}
+
+	rules := make(antispam.Rules, 0, len(rulesRaw))
+	for i := range rulesRaw {
+		ruleJSON := rulesJSON.GetIndex(i)
+
+		name := ruleJSON.Get("name").MustString()
+		if name == "" {
+			return nil, fmt.Errorf("name must be set")
+		}
+
+		threshold := ruleJSON.Get("threshold").MustInt()
+		if threshold < pipeline.DefaultAntispamThreshold {
+			logger.Warnf("invalid threshold value, antispam disabled for rule #%d", i)
+			threshold = pipeline.DefaultAntispamThreshold
+		}
+		if threshold != pipeline.DefaultAntispamThreshold {
+			threshold *= int(antispamMaintenanceInterval / time.Second)
+		}
+
+		doIfChecker, err := extractDoIfChecker(ruleJSON.Get("do_if"))
+		if err != nil {
+			return nil, err
+		}
+
+		if doIfChecker == nil {
+			return nil, fmt.Errorf("missing do_if section, rule #%d", i)
+		}
+
+		rules = append(rules, antispam.Rule{
+			Name:        name,
+			Threshold:   threshold,
+			DoIfChecker: doIfChecker,
+		})
+	}
+
+	return rules, nil
+}
+
+func extractAntispamSampler(settings *simplejson.Json) (*antispam.Sampler, error) {
+	sampleJSON, ok := settings.CheckGet("sampler")
+	if !ok {
+		return nil, nil
+	}
+
+	intervalStr := sampleJSON.Get("interval").MustString()
+	if intervalStr == "" {
+		return nil, fmt.Errorf("interval is required")
+	}
+	interval, err := time.ParseDuration(intervalStr)
+	if err != nil {
+		return nil, fmt.Errorf("parse interval: %w", err)
+	}
+	if interval <= 0 {
+		return nil, fmt.Errorf("interval must be > 0, got %s", interval)
+	}
+
+	first := sampleJSON.Get("first").MustInt64()
+	if first < 0 {
+		return nil, fmt.Errorf("first must be >= 0, got %d", first)
+	}
+
+	thereafter := sampleJSON.Get("thereafter").MustInt64()
+	if thereafter < 0 {
+		return nil, fmt.Errorf("thereafter must be >= 0, got %d", thereafter)
+	}
+	if first == 0 && thereafter == 0 {
+		return nil, fmt.Errorf("at least one of first/thereafter must be > 0")
+	}
+
+	return &antispam.Sampler{
+		Interval:     interval,
+		First:        first,
+		Thereafter:   thereafter,
+		MarkerField:  sampleJSON.Get("marker_field").MustString(),
+		MetricName:   sampleJSON.Get("metric_name").MustString(),
+		MetricLabels: sampleJSON.Get("metric_labels").MustStringArray(),
+	}, nil
 }
 
 func extractMatchMode(actionJSON *simplejson.Json) pipeline.MatchMode {

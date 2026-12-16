@@ -3,8 +3,6 @@ package doif
 import (
 	"errors"
 	"fmt"
-
-	insaneJSON "github.com/ozontech/insane-json"
 )
 
 // ! do-if-logical-op
@@ -28,7 +26,7 @@ func (t logicalOpType) String() string {
 	case logicalNot:
 		return "not"
 	default:
-		return "unknown" // nolint:goconst
+		return "unknown"
 	}
 }
 
@@ -179,24 +177,24 @@ func (n *logicalNode) Type() NodeType {
 	return NodeLogicalOp
 }
 
-func (n *logicalNode) Check(eventRoot *insaneJSON.Root) bool {
+func (n *logicalNode) Check(data Data) bool {
 	switch n.op {
 	case logicalOr:
 		for _, op := range n.operands {
-			if op.Check(eventRoot) {
+			if op.Check(data) {
 				return true
 			}
 		}
 		return false
 	case logicalAnd:
 		for _, op := range n.operands {
-			if !op.Check(eventRoot) {
+			if !op.Check(data) {
 				return false
 			}
 		}
 		return true
 	case logicalNot:
-		return !n.operands[0].Check(eventRoot)
+		return !n.operands[0].Check(data)
 	}
 	return false
 }
@@ -215,7 +213,7 @@ func (n *logicalNode) isEqualTo(n2 Node, level int) error {
 	for i := 0; i < len(n.operands); i++ {
 		if err := n.operands[i].isEqualTo(n2l.operands[i], level+1); err != nil {
 			tabs := make([]byte, 0, level)
-			for j := 0; j < level; j++ {
+			for range level {
 				tabs = append(tabs, '\t')
 			}
 			return fmt.Errorf("nodes with op %q have different operand nodes on position %d:\n%s%w", n.op, i, tabs, err)

@@ -9,6 +9,7 @@ import (
 	"net/http/pprof"
 	"runtime"
 	"runtime/debug"
+	"sync/atomic"
 
 	"github.com/bitly/go-simplejson"
 	"github.com/ozontech/file.d/buildinfo"
@@ -18,8 +19,8 @@ import (
 	"github.com/ozontech/file.d/pipeline"
 	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"go.uber.org/atomic"
 )
 
 type FileD struct {
@@ -36,7 +37,7 @@ type FileD struct {
 
 	// file_d metrics
 
-	versionMetric *prometheus.GaugeVec
+	versionMetric *metric.GaugeVec
 }
 
 func New(config *cfg.Config, httpAddr string) *FileD {
@@ -63,15 +64,15 @@ func (f *FileD) Start() {
 }
 
 func (f *FileD) initMetrics() {
-	f.metricCtl = metric.NewCtl("file_d", f.registry)
+	f.metricCtl = metric.NewCtl("file_d", f.registry, 0, 0)
 	f.versionMetric = f.metricCtl.RegisterGaugeVec("version", "", "version")
 	f.versionMetric.WithLabelValues(buildinfo.Version).Inc()
 }
 
 func (f *FileD) createRegistry() {
 	f.registry = prometheus.NewRegistry()
-	f.registry.MustRegister(prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
-	f.registry.MustRegister(prometheus.NewGoCollector())
+	f.registry.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	f.registry.MustRegister(collectors.NewGoCollector())
 	f.registry.MustRegister(newFdsCollector())
 }
 
