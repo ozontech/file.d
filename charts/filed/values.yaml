@@ -82,8 +82,9 @@ resources: {}
 #   - startupProbe:   /ready, succeeds only after all pipelines and plugins are initialized
 #   - readinessProbe: /ready, reflects whether File.d is ready to accept events
 #   - livenessProbe:  /live, reflects whether the process is alive
+# All probes are disabled by default; set enabled: true to enable a probe.
 startupProbe:
-  enabled: true
+  enabled: false
   httpGet:
     path: /ready
     port: metrics
@@ -93,7 +94,7 @@ startupProbe:
   successThreshold: 1
 
 readinessProbe:
-  enabled: true
+  enabled: false
   httpGet:
     path: /ready
     port: metrics
@@ -103,7 +104,7 @@ readinessProbe:
   successThreshold: 1
 
 livenessProbe:
-  enabled: true
+  enabled: false
   httpGet:
     path: /live
     port: metrics
