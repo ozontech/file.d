@@ -1,6 +1,7 @@
 package file
 
 import (
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -644,10 +645,6 @@ func (jp *jobProvider) tryResumeJobAndUnlock(job *Job, filename string) {
 	jp.jobsChan <- job
 }
 
-func (jp *jobProvider) continueJob(job *Job) {
-	jp.jobsChan <- job
-}
-
 func (jp *jobProvider) doneJob(job *Job) {
 	job.mu.Lock()
 	if job.isDone {
@@ -676,8 +673,12 @@ func (jp *jobProvider) truncateJob(job *Job) {
 
 	job.ignoreEventsLE = job.lastEventSeq
 
-	job.compressedOffset = 0
-	job.curOffset = job.seek(0, io.SeekStart, "truncation")
+	if job.isCompressed {
+		job.compressedOffset = 0
+		job.curOffset = 0
+	} else {
+		job.seek(0, io.SeekStart, "truncation")
+	}
 
 	for _, strOff := range job.offsets {
 		job.offsets.Set(strOff.Stream, 0)
@@ -808,7 +809,7 @@ func (jp *jobProvider) maintenanceJobs() {
 	notDone := 0
 	deleted := 0
 	moved := 0
-	errors := 0
+	errs := 0
 	for _, job := range jobs {
 		result := jp.maintenanceJob(job)
 		switch result {
@@ -823,11 +824,11 @@ func (jp *jobProvider) maintenanceJobs() {
 		case maintenanceResultMoved:
 			moved++
 		case maintenanceResultError:
-			errors++
+			errs++
 		}
 	}
 
-	jp.logger.Infof("file plugin maintenance stats: not done=%d, resumed=%d, reopened=%d, deleted=%d, moved=%d, errors=%d", notDone, resumed, reopened, deleted, moved, errors)
+	jp.logger.Infof("file plugin maintenance stats: not done=%d, resumed=%d, reopened=%d, deleted=%d, moved=%d, errors=%d", notDone, resumed, reopened, deleted, moved, errs)
 }
 
 func (jp *jobProvider) maintenanceJob(job *Job) int {
@@ -854,17 +855,12 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 
 	offset := job.seek(0, io.SeekCurrent, "maintenance")
 
-	// resume the job if the file has new data since it was read to the end. Compressed
-	// files can't be seeked, so their offset is always 0 and the size saved at EOF is used
+	expectedSize := offset
 	if job.isCompressed {
-		if stat.Size() != job.eofReadInfo.getSize() {
-			jp.tryResumeJobAndUnlock(job, filename)
-
-			return maintenanceResultResumed
-		}
-	} else if stat.Size() != offset {
+		expectedSize = job.eofReadInfo.getSize()
+	}
+	if stat.Size() != expectedSize {
 		jp.tryResumeJobAndUnlock(job, filename)
-
 		return maintenanceResultResumed
 	}
 
@@ -915,11 +911,18 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 		return maintenanceResultDeleted
 	}
 
+	if job.isCompressed && stat.Size() != job.eofReadInfo.getSize() {
+		job.file = file
+		jp.tryResumeJobAndUnlock(job, filename)
+		return maintenanceResultResumed
+	}
+
 	if jp.canMove(job) {
+		job.file = file
+
 		dst, err := jp.prepareMoveDestination(filename)
 		if err != nil {
 			jp.logger.Errorf("can't prepare move destination for %s: %s", filename, err)
-			job.file = file
 			job.seek(offset, io.SeekStart, "maintenance")
 			job.mu.Unlock()
 			return maintenanceResultError
@@ -927,32 +930,46 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 
 		if _, err := os.Stat(dst); err == nil {
 			jp.logger.Errorf("can't move file %s: destination %s already exists", filename, dst)
-			job.file = file
 			job.seek(offset, io.SeekStart, "maintenance")
 			job.mu.Unlock()
 			return maintenanceResultError
 		}
 
-		if err = file.Close(); err != nil {
-			jp.logger.Fatalf("can't close file %s before moving: %s", filename, err)
-		}
-
-		if err = os.Rename(filename, dst); err == nil {
-			jp.logger.Infof("file %s moved to %s", filename, dst)
-			jp.deleteJobAndUnlock(job)
-			return maintenanceResultMoved
-		}
-		jp.logger.Errorf("can't move file %s to %s: %s", filename, dst, err)
-
-		file, err = os.Open(filename)
+		out, err := os.Create(dst)
 		if err != nil {
-			jp.deleteJobAndUnlock(job)
-			return maintenanceResultDeleted
+			jp.logger.Errorf("can't create file %s: %s", dst, err)
+			job.seek(offset, io.SeekStart, "maintenance")
+			job.mu.Unlock()
+			return maintenanceResultError
 		}
-		job.file = file
-		job.seek(offset, io.SeekStart, "maintenance")
-		job.mu.Unlock()
-		return maintenanceResultError
+
+		_, err = io.Copy(out, file)
+		closeErr := out.Close()
+		if err == nil {
+			err = closeErr
+		}
+
+		if err != nil {
+			err = errors.Join(err, os.Remove(dst))
+			jp.logger.Errorf("can't copy file %s to %s: %s", filename, dst, err)
+			job.seek(offset, io.SeekStart, "maintenance")
+			job.mu.Unlock()
+			return maintenanceResultError
+		}
+
+		if err := os.Remove(filename); err != nil {
+			jp.logger.Errorf("can't remove file %s after copying to %s: %s", filename, dst, err)
+			job.seek(offset, io.SeekStart, "maintenance")
+			job.mu.Unlock()
+			return maintenanceResultError
+		}
+
+		if err := file.Close(); err != nil {
+			jp.logger.Errorf("can't close file %s after moving: %s", filename, err)
+		}
+		jp.logger.Infof("file %s moved to %s", filename, dst)
+		jp.deleteJobAndUnlock(job)
+		return maintenanceResultMoved
 	}
 
 	if jp.config.RemoveAfter_ > 0 && xtime.GetInaccurateTime().Sub(job.eofReadInfo.getTimestamp()) > jp.config.RemoveAfter_ {

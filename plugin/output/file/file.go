@@ -43,6 +43,7 @@ type Plugin struct {
 	nextIdxByPath  map[string]int
 	sealIdxFile    string // stores the next file index for each target path
 	staticPath     string // empty when the path depends on event fields or dates
+	pathOps        []substitution.SubstitutionOp
 
 	sealUpTickerDone chan struct{} // closed when sealUpTicker goroutine returns
 	SealUpCallback   func(string)
@@ -86,6 +87,7 @@ type Config struct {
 	// >
 	// > The path may contain `${field}` and `%y`, `%m`, `%d`.
 	// > For example, if `target_file` is `/var/log/%y/%m/%d/${host}/file-d.log` file will be `/var/log/2006/01/02/host1/1893445200_file-d.log`
+	// > Use only trusted or validated event fields in `target_file`. The plugin doesn't check field values for path traversal.
 	TargetFile string `json:"target_file" default:"/var/log/file-d.log"` // *
 
 	// > @3@4@5@6
@@ -180,6 +182,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	if err != nil {
 		p.logger.Fatalf("can't parse target file: %s", err)
 	}
+	p.pathOps = pathOps
 
 	hasDynamicFields := false
 	for _, op := range pathOps {
@@ -244,7 +247,7 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) {
 	if *workerData == nil {
 		state := &workerState{outBuf: make([]byte, 0, p.config.BatchSize_*p.avgEventSize)}
 		if p.staticPath == "" {
-			state.pathOps, _ = substitution.ParseSubstitution(p.config.TargetFile, nil, p.logger.Desugar())
+			state.pathOps = substitution.CloneOps(p.pathOps)
 			state.pathBuf = make([]byte, 0, len(p.config.TargetFile))
 			state.eventsByPath = make(map[string]*[]*pipeline.Event)
 		}
@@ -489,7 +492,6 @@ func (p *Plugin) sealUpFile(now time.Time, active *activeFile, info os.FileInfo)
 		if err := active.file.Close(); err != nil {
 			p.logger.Panicf("can't close file %s: %s", active.file.Name(), err)
 		}
-
 	}
 
 	oldPath := filepath.Join(active.dir, info.Name())

@@ -122,33 +122,32 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 				continue
 			}
 
-			// compressed files can't be seeked, so they are always re-read from the beginning;
-			// drop the tail from the previous read, it will be read again
+			// start reading the compressed file from the beginning.
 			if _, err := file.Seek(0, io.SeekStart); err != nil {
 				logger.Fatalf("file %d:%s seek error: %s", sourceID, sourceName, err.Error())
 			}
+			// drop the previous partial line since in will be read again
 			job.tail = job.tail[:0]
 			lastOffset = 0
 
+			var err error
 			switch job.mimeType {
 			case mimeTypeLz4:
 				reader = lz4.NewReader(file)
 			case mimeTypeGzip:
-				gzipReader, err := gzip.NewReader(file)
-				if err != nil {
-					logger.Fatalf("can't create gzip reader for %s: %s", file.Name(), err)
-				}
-				reader = gzipReader
+				reader, err = gzip.NewReader(file)
 			case mimeTypeZstd:
-				zstdReader, err := zstd.NewReader(file)
-				if err != nil {
-					logger.Fatalf("can't create zstd reader for %s: %s", file.Name(), err)
-				}
-				reader = zstdReader
+				reader, err = zstd.NewReader(file)
+			}
+
+			if err != nil {
+				logger.Warnf("skipping compressed file %s: %s", file.Name(), err)
+				jobProvider.doneJob(job)
+				continue
 			}
 		}
 
-		if job.isCompressed && stream == nil && len(offsets) > 0 {
+		if job.isCompressed && len(offsets) > 0 {
 			// skip processed lines cause we cannot use fseek on a compressed file
 			minOffset := int64(math.MaxInt64)
 			for _, offset := range offsets {
@@ -239,7 +238,7 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 		// tail of read is in accumBuf, save it
 		job.tail = append(job.tail[:0], accumBuf...)
 		job.mu.Lock()
-		job.curOffset += readTotal
+		job.curOffset = lastOffset + readTotal
 		if stream != nil {
 			job.compressedOffset = stream.pos
 		}
