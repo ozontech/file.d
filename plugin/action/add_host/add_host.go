@@ -1,10 +1,10 @@
 package add_host
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/ozontech/file.d/fd"
-	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 )
 
@@ -37,14 +37,16 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 
-	var err error
-	p.hostname, err = os.Hostname()
+	hostname, err := os.Hostname()
 	if err != nil {
-		logger.Fatal(err)
+		return fmt.Errorf("can't get hostname: %w", err)
 	}
+	p.hostname = hostname
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

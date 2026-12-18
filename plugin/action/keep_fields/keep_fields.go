@@ -1,6 +1,8 @@
 package keep_fields
 
 import (
+	"fmt"
+
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
@@ -76,7 +78,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 func (p *Plugin) Stop() {
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.logger = params.Logger.Desugar()
 
 	p.config = config.(*Config)
@@ -87,7 +89,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	var err error
 	p.fieldPaths, err = cfg.ParseNestedFields(p.config.Fields)
 	if err != nil {
-		p.logger.Fatal("can't parse nested fields", zap.Error(err))
+		return fmt.Errorf("can't parse nested fields: %w", err)
 	}
 
 	p.parsedFieldsRoot = newFieldPathNode() // root node
@@ -113,6 +115,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	for i := 0; i < fieldMaxDepth; i++ {
 		p.fieldsDepthSlice[i] = make([]string, 0, 100)
 	}
+
+	return nil
 }
 
 func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {

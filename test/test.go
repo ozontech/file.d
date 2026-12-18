@@ -44,7 +44,10 @@ func startCasePipeline(act func(pipeline *pipeline.Pipeline), out func(event *pi
 	x.Store(int32(eventCount))
 
 	pipelineOpts = append(pipelineOpts, "passive")
-	p := NewPipeline(nil, pipelineOpts...)
+	p, err := NewPipeline(nil, pipelineOpts...)
+	if err != nil {
+		panic(err)
+	}
 
 	p.SetInput(inputInfo)
 
@@ -97,7 +100,7 @@ func WaitForEvents(x *atomic.Int32) {
 	}
 }
 
-func NewPipeline(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...string) *pipeline.Pipeline {
+func NewPipeline(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...string) (*pipeline.Pipeline, error) {
 	parallel := Opts(pipelineOpts).Has("parallel")
 	perf := Opts(pipelineOpts).Has("perf")
 	mock := Opts(pipelineOpts).Has("mock")
@@ -142,7 +145,10 @@ func NewPipeline(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...str
 		pName += strconv.Itoa(rand.Int())
 	}
 
-	p := pipeline.New(pName, settings, prometheus.NewRegistry(), zap.NewNop())
+	p, err := pipeline.New(pName, settings, prometheus.NewRegistry(), zap.NewNop())
+	if err != nil {
+		return nil, err
+	}
 	if !parallel {
 		p.DisableParallelism()
 	}
@@ -183,12 +189,15 @@ func NewPipeline(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...str
 		p.Start()
 	}
 
-	return p
+	return p, nil
 }
 
 func NewPipelineMock(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...string) (*pipeline.Pipeline, *fake.Plugin, *devnull.Plugin) {
 	pipelineOpts = append(pipelineOpts, "mock")
-	p := NewPipeline(actions, pipelineOpts...)
+	p, err := NewPipeline(actions, pipelineOpts...)
+	if err != nil {
+		panic(err)
+	}
 
 	return p, p.GetInput().(*fake.Plugin), p.GetOutput().(*devnull.Plugin)
 }

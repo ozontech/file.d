@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -295,7 +296,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger.Desugar()
 	p.config = config.(*Config)
@@ -332,15 +333,20 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	var err error
 	p.tokenSource, err = cfg.GetKafkaClientOAuthTokenSource(p.ctx, p.config)
 	if err != nil {
-		p.logger.Fatal("can't create oauth token source", zap.Error(err))
+		return fmt.Errorf("can't create oauth token source: %w", err)
 	}
 
-	p.client = NewClient(p.ctx, p.config, p.logger, p.s, p.tokenSource)
+	p.client, err = NewClient(p.ctx, p.config, p.logger, p.s, p.tokenSource)
+	if err != nil {
+		return err
+	}
 
 	p.controller.UseSpread()
 	p.controller.DisableStreams()
 
 	go p.s.consume(p.ctx, p.client)
+
+	return nil
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
@@ -351,22 +357,26 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 func (p *Plugin) Stop() {
 	p.logger.Info("stopping")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	if p.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 
-	err := p.client.CommitMarkedOffsets(ctx)
-	if err != nil {
-		p.commitErrorsMetric.Inc()
-		p.logger.Error("can't commit marked offsets", zap.Error(err))
+		err := p.client.CommitMarkedOffsets(ctx)
+		if err != nil {
+			p.commitErrorsMetric.Inc()
+			p.logger.Error("can't commit marked offsets", zap.Error(err))
+		}
+
+		p.client.Close()
 	}
-
-	p.client.Close()
 
 	if p.tokenSource != nil {
 		p.tokenSource.Stop()
 	}
 
-	p.cancelFunc()
+	if p.cancelFunc != nil {
+		p.cancelFunc()
+	}
 }
 
 func (p *Plugin) Commit(event *pipeline.Event) {

@@ -1,6 +1,7 @@
 package file
 
 import (
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -242,17 +243,19 @@ func (jp *jobProvider) resolvePathsToAbs(paths []string, currentDir string) []st
 	return paths
 }
 
-func (jp *jobProvider) start() {
+func (jp *jobProvider) start() error {
 	jp.logger.Infof("starting job provider persistence mode=%s", jp.config.PersistenceMode)
 	if jp.config.OffsetsOp_ == offsetsOpContinue {
 		offsets, err := jp.offsetDB.load()
 		if err != nil {
-			logger.Panicf("can't load offsets: %s", err.Error())
+			return fmt.Errorf("can't load offsets: %w", err)
 		}
 		jp.loadedOffsets = offsets
 	}
 
-	jp.watcher.start()
+	if err := jp.watcher.start(); err != nil {
+		return fmt.Errorf("can't start watcher: %w", err)
+	}
 
 	if jp.config.PersistenceMode_ == persistenceModeAsync {
 		go jp.saveOffsetsCyclic(jp.config.AsyncInterval_)
@@ -262,6 +265,8 @@ func (jp *jobProvider) start() {
 
 	go jp.reportStats()
 	go jp.maintenance()
+
+	return nil
 }
 
 func (jp *jobProvider) stop() {

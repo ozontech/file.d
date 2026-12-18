@@ -135,13 +135,15 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 
 	p.fields = make([][]string, 0, len(p.config.Fields))
 	for _, fs := range p.config.Fields {
 		p.fields = append(p.fields, cfg.ParseFieldSelector(string(fs)))
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {}

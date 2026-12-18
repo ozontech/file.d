@@ -185,7 +185,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 }
 
 // Start plugin.
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.logger = params.Logger
 	p.params = params
 	p.config = config.(*Config)
@@ -223,7 +223,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	}
 	p.config.FileConfig.Meta = fileMeta
 
-	p.fp.Start(&p.config.FileConfig, params)
+	return p.fp.Start(&p.config.FileConfig, params)
 }
 
 func setBuiltInMeta(metaConfig cfg.MetaTemplates) {

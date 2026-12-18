@@ -733,7 +733,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 
@@ -753,8 +753,10 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		p.decoder, err = decoder.NewCSVDecoder(p.config.Params)
 	}
 	if err != nil {
-		p.logger.Fatal(fmt.Sprintf("can't create %s decoder", p.config.Decoder), zap.Error(err))
+		return fmt.Errorf("can't create %s decoder: %w", p.config.Decoder, err)
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {}

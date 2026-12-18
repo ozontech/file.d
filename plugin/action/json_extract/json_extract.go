@@ -1,6 +1,8 @@
 package json_extract
 
 import (
+	"fmt"
+
 	"github.com/go-faster/jx"
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
@@ -155,7 +157,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.decoder = &jx.Decoder{}
 
@@ -172,8 +174,10 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	}
 
 	if len(p.extractFields.root.children) == 0 {
-		params.Logger.Fatal("extract fields are empty")
+		return fmt.Errorf("extract fields are empty")
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {}

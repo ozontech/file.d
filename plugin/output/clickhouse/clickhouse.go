@@ -386,12 +386,12 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	p.bannedEndpointsMetric.Set(0)
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.logger = params.Logger.Desugar()
 	p.config = config.(*Config)
 
 	if len(p.config.Addresses) == 0 {
-		p.logger.Fatal("config.addresses can't be empty")
+		return fmt.Errorf("config.addresses can't be empty")
 	}
 
 	p.pendingHosts = make(map[Address]struct{}, len(p.config.Addresses))
@@ -401,16 +401,16 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.ctx, p.cancelFunc = context.WithCancel(context.Background())
 
 	if p.config.Retention_ < 1 {
-		p.logger.Fatal("'retention' can't be <1")
+		return fmt.Errorf("'retention' can't be <1")
 	}
 	if p.config.InsertTimeout_ < 1 {
-		p.logger.Fatal("'db_request_timeout' can't be <1")
+		return fmt.Errorf("'db_request_timeout' can't be <1")
 	}
 	if p.config.ReconnectInterval_ < 1 {
-		p.logger.Fatal("'reconnect_interval' can't be <1")
+		return fmt.Errorf("'reconnect_interval' can't be <1")
 	}
 	if p.config.BanPeriod_ < 0 {
-		p.logger.Fatal("'ban_period' cant't be <0")
+		return fmt.Errorf("'ban_period' can't be <0")
 	}
 
 	p.cbEnabled = p.config.BanPeriod_ > 0 && len(p.config.Addresses) > 1
@@ -428,7 +428,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 
 	schema, err := inferInsaneColInputs(p.config.Columns)
 	if err != nil {
-		p.logger.Fatal("invalid database schema", zap.Error(err))
+		return fmt.Errorf("invalid database schema: %w", err)
 	}
 	input := inputFromColumns(schema)
 	p.query = input.Into(p.config.Table)
@@ -456,7 +456,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	if p.config.CACert != "" {
 		b := xtls.NewConfigBuilder()
 		if err := b.AppendCARoot(p.config.CACert); err != nil {
-			p.logger.Fatal("can't append CA root", zap.Error(err))
+			return fmt.Errorf("can't append CA root: %w", err)
 		}
 		p.tlsConfig = b.Build()
 	}
@@ -481,7 +481,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	}
 
 	if len(p.instances) == 0 && p.config.FatalOnFailedInsert {
-		p.logger.Fatal("cannot start: no available clickhouse addresses in config")
+		return fmt.Errorf("cannot start: no available clickhouse addresses in config")
 	}
 
 	if p.cbEnabled {
@@ -537,6 +537,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	)
 
 	p.batcher.Start(p.ctx)
+
+	return nil
 }
 
 func (p *Plugin) createConnection(addr Address) (*chpool.Pool, error) {

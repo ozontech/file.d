@@ -192,20 +192,22 @@ func getSharedCache(ttl time.Duration, pipelineName string, index int) *Cache {
 	return cache
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 
 	p.cache = getSharedCache(p.config.TTL_, params.PipelineName, params.Index)
 
 	if len(p.config.Fields) == 0 {
-		p.logger.Fatal("you have to set fields")
+		return fmt.Errorf("you have to set fields")
 	}
 
 	p.keys = parseFields(p.config.KeyFields)
 	p.fields = parseFields(p.config.Fields)
 
 	p.registerMetrics(params.MetricCtl, p.config.MetricPrefix)
+
+	return nil
 }
 
 func parseFields(fields []cfg.FieldSelector) *parsedFields {

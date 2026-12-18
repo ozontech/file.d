@@ -15,7 +15,10 @@ import (
 )
 
 func TestPipeline(t *testing.T) {
-	p := test.NewPipeline(nil, "passive")
+	p, err := test.NewPipeline(nil, "passive")
+	if err != nil {
+		t.Fatal(err)
+	}
 	config := config()
 	dir, err := os.MkdirTemp(os.TempDir(), "file.d_k8s")
 	if err != nil {

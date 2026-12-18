@@ -3,8 +3,10 @@ package fd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"runtime"
@@ -54,13 +56,24 @@ func (f *FileD) SetConfig(config *cfg.Config) {
 	f.config = config
 }
 
-func (f *FileD) Start() {
+// Start is onetimer, if something went wrong, FileD is in not restartable state.
+func (f *FileD) Start() error {
 	logger.Infof("starting file.d")
 
-	f.createRegistry()
+	if err := f.createRegistry(); err != nil {
+		return err
+	}
+
 	f.initMetrics()
-	f.startHTTP()
-	f.startPipelines()
+	if err := f.startHTTP(); err != nil {
+		return err
+	}
+	if err := f.startPipelines(); err != nil {
+		f.forceStopHTTP()
+		return err
+	}
+
+	return nil
 }
 
 func (f *FileD) initMetrics() {
@@ -69,26 +82,49 @@ func (f *FileD) initMetrics() {
 	f.versionMetric.WithLabelValues(buildinfo.Version).Inc()
 }
 
-func (f *FileD) createRegistry() {
+func (f *FileD) createRegistry() error {
 	f.registry = prometheus.NewRegistry()
-	f.registry.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	f.registry.MustRegister(collectors.NewGoCollector())
-	f.registry.MustRegister(newFdsCollector())
+	return errors.Join(
+		f.registry.Register(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{})),
+		f.registry.Register(collectors.NewGoCollector()),
+		f.registry.Register(newFdsCollector()),
+	)
 }
 
-func (f *FileD) startPipelines() {
-	f.Pipelines = f.Pipelines[:0]
+func (f *FileD) startPipelines() error {
+	var err error
 	for name, config := range f.config.Pipelines {
-		f.addPipeline(name, config)
+		if err = f.addPipeline(name, config); err != nil {
+			return err
+		}
 	}
-	for _, p := range f.Pipelines {
-		p.Start()
+
+	lastStartedIndex := -1
+
+	defer func() {
+		if err != nil {
+			for i := 0; i < lastStartedIndex; i++ {
+				f.Pipelines[i].Stop()
+			}
+		}
+	}()
+
+	for i, p := range f.Pipelines {
+		if err = p.Start(); err != nil {
+			lastStartedIndex = i
+			return err
+		}
 	}
+
+	return nil
 }
 
-func (f *FileD) addPipeline(name string, config *cfg.PipelineConfig) {
+func (f *FileD) addPipeline(name string, config *cfg.PipelineConfig) error {
 	mux := f.mux
-	settings := extractPipelineParams(config.Raw.Get("settings"))
+	settings, err := extractPipelineParams(config.Raw.Get("settings"))
+	if err != nil {
+		return fmt.Errorf("failed to extract pipeline params: %w", err)
+	}
 
 	values := map[string]int{
 		"capacity":   settings.Capacity,
@@ -100,24 +136,33 @@ func (f *FileD) addPipeline(name string, config *cfg.PipelineConfig) {
 	if settings.Pool == pipeline.PoolTypeLowMem {
 		insaneJSON.StartNodePoolSize = 16
 	}
-	p := pipeline.New(name, settings, f.registry, logger.Instance.Named(name).Desugar())
-	err := f.setupInput(p, config, values)
+
+	p, err := pipeline.New(name, settings, f.registry, logger.Instance.Named(name).Desugar())
 	if err != nil {
-		logger.Fatalf("can't create pipeline %q: %s", name, err.Error())
+		return fmt.Errorf("failed to create pipeline: %w", err)
+	}
+
+	err = f.setupInput(p, config, values)
+	if err != nil {
+		return fmt.Errorf("failed to create pipeline %q: %w", name, err)
 	}
 
 	actions := config.Raw.Get("actions")
 	if err := SetupActions(p, f.plugins, actions, values); err != nil {
-		logger.Fatalf("can't create pipeline %q: %s", name, err.Error())
+		return fmt.Errorf("failed to create pipeline %q: %w", name, err)
 	}
 
 	err = f.setupOutput(p, config, values)
 	if err != nil {
-		logger.Fatalf("can't create pipeline %q: %s", name, err.Error())
+		return fmt.Errorf("failed to create pipeline %q: %w", name, err)
 	}
 
-	p.SetupHTTPHandlers(mux)
+	if err = p.SetupHTTPHandlers(mux); err != nil {
+		return err
+	}
+
 	f.Pipelines = append(f.Pipelines, p)
+	return nil
 }
 
 func (f *FileD) setupInput(p *pipeline.Pipeline, pipelineConfig *cfg.PipelineConfig, values map[string]int) error {
@@ -176,20 +221,26 @@ func setupAction(p *pipeline.Pipeline, plugins *PluginRegistry, index int, t str
 
 	doIfChecker, err := extractDoIfChecker(actionJSON.Get("do_if"))
 	if err != nil {
-		logger.Fatalf(`failed to extract "do_if" conditions for action %d/%s in pipeline %q: %s`, index, t, p.Name, err.Error())
+		return fmt.Errorf(`failed to extract "do_if" conditions for action %d/%s in pipeline %q: %w`, index, t, p.Name, err)
 	}
 
 	matchMode := extractMatchMode(actionJSON)
 	if matchMode == pipeline.MatchModeUnknown {
 		return fmt.Errorf("unknown match_mode value for action %d/%s", index, t)
 	}
+
 	matchInvert := extractMatchInvert(actionJSON)
 	conditions, err := extractConditions(actionJSON.Get("match_fields"))
 	if err != nil {
 		return fmt.Errorf("can't extract conditions for action %d/%s: %s", index, t, err.Error())
 	}
+
 	metricName, metricLabels, skipStatus := extractMetrics(actionJSON)
-	configJSON := makeActionJSON(actionJSON)
+	configJSON, err := makeActionJSON(actionJSON)
+	if err != nil {
+		return fmt.Errorf("failed to make action json: %w", err)
+	}
+
 	config, err := pipeline.GetConfig(info, configJSON, values)
 	if err != nil {
 		return fmt.Errorf("wrong config for action %d/%s in pipeline %q: %s", index, t, p.Name, err.Error())
@@ -275,12 +326,12 @@ func (f *FileD) getStaticInfo(pipelineConfig *cfg.PipelineConfig, pluginKind pip
 
 			deadqueueConfigJson, err := deadqueue.Encode()
 			if err != nil {
-				logger.Panicf("can't create config json for %s deadqueue", deadqueueType)
+				return nil, fmt.Errorf("failed to create config json for %s deadqueue: %w", deadqueueType, err)
 			}
 
 			config, err := pipeline.GetConfig(deadqueueInfo, deadqueueConfigJson, values)
 			if err != nil {
-				logger.Fatalf("error on creating deadqueue of %s with type %q: %s", deadqueueType, pluginKind, err.Error())
+				return nil, fmt.Errorf("error on creating deadqueue of %s with type %q: %w", deadqueueType, pluginKind, err)
 			}
 			deadqueueInfo.Config = config
 
@@ -292,11 +343,11 @@ func (f *FileD) getStaticInfo(pipelineConfig *cfg.PipelineConfig, pluginKind pip
 
 	configJson, err := configJSON.Encode()
 	if err != nil {
-		logger.Panicf("can't create config json for %s", t)
+		return nil, fmt.Errorf("can't create config json for %s: %w", t, err)
 	}
 	config, err := pipeline.GetConfig(info, configJson, values)
 	if err != nil {
-		logger.Fatalf("error on creating %s with type %q: %s", t, pluginKind, err.Error())
+		return nil, fmt.Errorf("error on creating %s with type %q: %w", t, pluginKind, err)
 	}
 
 	infoCopy := *info
@@ -319,15 +370,26 @@ func (f *FileD) Stop(ctx context.Context) error {
 	var err error
 	if f.server != nil {
 		err = f.server.Shutdown(ctx)
+		<-f.stopChan
 	}
-	<-f.stopChan
 
 	return err
 }
 
-func (f *FileD) startHTTP() {
-	if f.httpAddr == "off" {
+func (f *FileD) forceStopHTTP() {
+	if f.server == nil {
 		return
+	}
+
+	if err := f.server.Close(); err != nil {
+		logger.Errorf("can't close http server: %s", err.Error())
+	}
+	<-f.stopChan
+}
+
+func (f *FileD) startHTTP() error {
+	if f.httpAddr == "off" {
+		return nil
 	}
 
 	mux := f.mux
@@ -367,16 +429,22 @@ func (f *FileD) startHTTP() {
 		},
 	})
 
+	listener, err := net.Listen("tcp", f.httpAddr)
+	if err != nil {
+		return fmt.Errorf("http listening error address=%q: %w", f.httpAddr, err)
+	}
+
 	f.server = &http.Server{Addr: f.httpAddr, Handler: mux}
 	f.stopChan = make(chan struct{})
 
-	go f.listenHTTP()
+	go f.listenHTTP(listener)
+	return nil
 }
 
-func (f *FileD) listenHTTP() {
-	err := f.server.ListenAndServe()
-	if err != http.ErrServerClosed {
-		logger.Fatalf("http listening error address=%q: %s", f.httpAddr, err.Error())
+func (f *FileD) listenHTTP(listener net.Listener) {
+	err := f.server.Serve(listener)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Errorf("http serving error address=%q: %s", f.httpAddr, err.Error())
 	}
 	close(f.stopChan)
 }

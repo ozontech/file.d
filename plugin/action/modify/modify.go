@@ -1,6 +1,8 @@
 package modify
 
 import (
+	"fmt"
+
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/cfg/substitution"
 	"github.com/ozontech/file.d/fd"
@@ -73,7 +75,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.fieldOps = make([]fieldOp, 0, len(*p.config))
 	p.logger = params.Logger.Desugar()
@@ -89,7 +91,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		// substitution ops in this plugin
 		ops, err := substitution.ParseSubstitution(value, filtersBuf, p.logger)
 		if err != nil {
-			p.logger.Fatal("can't parse substitution", zap.Error(err))
+			return fmt.Errorf("can't parse substitution: %w", err)
 		}
 
 		if len(ops) == 0 {
@@ -101,6 +103,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 			ops:   ops,
 		})
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

@@ -1,6 +1,7 @@
 package mask
 
 import (
+	"fmt"
 	"regexp"
 	"unicode/utf8"
 
@@ -95,31 +96,33 @@ type Mask struct {
 	appliedMetric *metric.CounterVec
 }
 
-func compileMasks(masks []Mask, logger *zap.Logger) []Mask {
+func compileMasks(masks []Mask, logger *zap.Logger) ([]Mask, error) {
 	for i := range masks {
 		mask := &masks[i]
 		if mask.MaxCount > 0 && mask.ReplaceWord != "" {
-			logger.Fatal("invalid mask configuration")
+			return nil, fmt.Errorf("invalid mask configuration")
 		}
 	}
 
 	for i := range masks {
-		compileMask(&masks[i], logger)
+		if err := compileMask(&masks[i], logger); err != nil {
+			return nil, err
+		}
 	}
 
-	return masks
+	return masks, nil
 }
 
-func compileMask(m *Mask, logger *zap.Logger) {
+func compileMask(m *Mask, logger *zap.Logger) error {
 	if m.Re == "" && len(m.MatchRules) == 0 {
-		logger.Fatal("mask must have either nonempty regex or ruleset, or both")
+		return fmt.Errorf("mask must have either nonempty regex or ruleset, or both")
 	}
 
 	if m.DoIfCheckerMap != nil {
 		var err error
 		m.DoIfChecker, err = doif.NewFromMap(m.DoIfCheckerMap)
 		if err != nil {
-			logger.Fatal("can't init do_if for mask", zap.Error(err))
+			return fmt.Errorf("can't init do_if for mask: %w", err)
 		}
 	} else {
 		m.use = true
@@ -128,7 +131,7 @@ func compileMask(m *Mask, logger *zap.Logger) {
 	setModeReplace := m.ReplaceWord != ""
 	setModeCut := m.CutValues
 	if setModeReplace && setModeCut {
-		logger.Fatal("replace mode and cut mode are incompatible")
+		return fmt.Errorf("replace mode and cut mode are incompatible")
 	}
 
 	switch {
@@ -144,22 +147,28 @@ func compileMask(m *Mask, logger *zap.Logger) {
 		logger.Info("compiling", zap.String("re", m.Re), zap.Ints("groups", m.Groups))
 		re, err := regexp.Compile(m.Re)
 		if err != nil {
-			logger.Fatal("error on compiling regexp", zap.String("re", m.Re))
+			return fmt.Errorf("error on compiling regexp %q: %w", m.Re, err)
+		}
+		groups, err := cfg.VerifyGroupNumbers(m.Groups, re.NumSubexp())
+		if err != nil {
+			return err
 		}
 		m.Re_ = re
-		m.Groups = cfg.VerifyGroupNumbers(m.Groups, re.NumSubexp(), logger)
+		m.Groups = groups
 	}
 	for i, matchRule := range m.MatchRules {
 		if len(matchRule.Rules) == 0 {
-			logger.Fatal("ruleset must contain at least one rule")
+			return fmt.Errorf("ruleset must contain at least one rule")
 		}
 		for _, rule := range matchRule.Rules {
 			if len(rule.Values) == 0 {
-				logger.Fatal("rule in ruleset must have at least one value")
+				return fmt.Errorf("rule in ruleset must have at least one value")
 			}
 		}
 		m.MatchRules[i].Prepare()
 	}
+
+	return nil
 }
 
 func (m *Mask) checkMatchRules(value []byte) bool {

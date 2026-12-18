@@ -105,7 +105,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) error {
 	sharedConfig := *config.(*Config)
 	conf := sharedConfig.Clone() // clone shared config to be able to modify it
 
@@ -121,6 +121,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams
 		p.paths = append(p.paths, selector)
 		p.names = append(p.names, name)
 	})
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

@@ -34,7 +34,7 @@ const (
 	newLine             = `\n`
 )
 
-func (p *MultilineAction) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *MultilineAction) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.logger = params.Logger
 	p.controller = params.Controller
 	p.maxEventSize = params.PipelineSettings.MaxEventSize
@@ -48,6 +48,8 @@ func (p *MultilineAction) Start(config pipeline.AnyConfig, params *pipeline.Acti
 	p.allowedNodeLabels = cfg.ListToMap(p.config.AllowedNodeLabels)
 
 	p.eventBuf = append(p.eventBuf, '"')
+
+	return nil
 }
 
 func (p *MultilineAction) Stop() {

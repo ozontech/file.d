@@ -124,14 +124,20 @@ func parseRegexFilter(data string, offset int, logger *zap.Logger) (FieldFilter,
 	if err := json.Unmarshal([]byte(args[0]), &reStr); err != nil {
 		return nil, filterEndPos, fmt.Errorf("failed to parse regexp filter regexp string: %w", err)
 	}
-	re := regexp.MustCompile(reStr)
+	re, err := regexp.Compile(reStr)
+	if err != nil {
+		return nil, filterEndPos, fmt.Errorf("failed to compile regexp filter regexp: %w", err)
+	}
 	if err := json.Unmarshal([]byte(args[1]), &limit); err != nil {
 		return nil, filterEndPos, fmt.Errorf("failed to parse regexp filter limit: %w", err)
 	}
 	if err := json.Unmarshal([]byte(args[2]), &groups); err != nil {
 		return nil, filterEndPos, fmt.Errorf("failed to parse regexp filter groups: %w", err)
 	}
-	cfg.VerifyGroupNumbers(groups, re.NumSubexp(), logger)
+	groups, err = cfg.VerifyGroupNumbers(groups, re.NumSubexp())
+	if err != nil {
+		return nil, filterEndPos, err
+	}
 	if err := json.Unmarshal([]byte(args[3]), &separator); err != nil {
 		return nil, filterEndPos, fmt.Errorf("failed to parse regexp filter separator: %w", err)
 	}

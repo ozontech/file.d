@@ -1,6 +1,7 @@
 package mask
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -203,21 +204,26 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = *config.(*Config)                            // copy shared config
 	p.config.Masks = append([]Mask(nil), p.config.Masks...) // copy shared masks
 
 	p.maskBuf = make([]byte, 0, params.PipelineSettings.AvgEventSize)
 	p.sourceBuf = make([]byte, 0, params.PipelineSettings.AvgEventSize)
 	p.logger = params.Logger.Desugar()
-	p.config.Masks = compileMasks(p.config.Masks, p.logger)
+
+	masks, err := compileMasks(p.config.Masks, p.logger)
+	if err != nil {
+		return fmt.Errorf("failed to compile masks: %w", err)
+	}
+	p.config.Masks = masks
 
 	if err := p.gatherFieldPaths(); err != nil {
-		p.logger.Fatal("failed to gather ignore/process fields paths", zap.Error(err))
+		return fmt.Errorf("failed to gather ignore/process fields paths: %w", err)
 	}
 
 	if err := p.gatherFieldMasksTree(); err != nil {
-		p.logger.Fatal("failed to build field masks tree", zap.Error(err))
+		return fmt.Errorf("failed to build field masks tree: %w", err)
 	}
 
 	for i := range p.config.Masks {
@@ -235,15 +241,24 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		}
 	}
 
-	p.registerMetrics(params.MetricCtl)
+	if err := p.registerMetrics(params.MetricCtl); err != nil {
+		return fmt.Errorf("failed to register metrics: %w", err)
+	}
+
+	return nil
 }
 
-func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
-	p.maskAppliedMetric = p.makeMetric(ctl,
+func (p *Plugin) registerMetrics(ctl *metric.Ctl) error {
+	maskAppliedMetric, err := p.makeMetric(ctl,
 		p.config.AppliedMetricName,
 		"Number of times mask plugin found the provided pattern",
 		p.config.AppliedMetricLabels...,
 	)
+	if err != nil {
+		return err
+	}
+	p.maskAppliedMetric = maskAppliedMetric
+
 	for i := range p.config.Masks {
 		mask := &p.config.Masks[i]
 		if mask.MetricName == p.config.AppliedMetricName {
@@ -253,12 +268,18 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 			)
 			continue
 		}
-		mask.appliedMetric = p.makeMetric(ctl,
+		appliedMetric, err := p.makeMetric(ctl,
 			mask.MetricName,
 			"Number of times mask found in the provided pattern",
 			mask.MetricLabels...,
 		)
+		if err != nil {
+			return err
+		}
+		mask.appliedMetric = appliedMetric
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

@@ -14,7 +14,8 @@ import (
 )
 
 func doTest(t *testing.T, config *Config, clients int, parallel bool) {
-	p := test.NewPipeline(nil, "passive")
+	p, err := test.NewPipeline(nil, "passive")
+	require.NoError(t, err)
 
 	test.NewConfig(config, nil)
 	p.SetInput(&pipeline.InputPluginInfo{

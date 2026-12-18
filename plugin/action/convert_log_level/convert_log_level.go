@@ -82,11 +82,13 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger
 
 	p.config.Style = strings.ToLower(strings.TrimSpace(p.config.Style))
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

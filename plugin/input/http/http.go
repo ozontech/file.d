@@ -274,7 +274,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.config = config.(*Config)
 	p.params = params
 	p.logger = params.Logger.Desugar()
@@ -293,7 +293,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	}
 
 	if err := p.config.CORS.prepareAllowedOrigins(); err != nil {
-		p.logger.Fatal("failed to prepare allowed origins", zap.Error(err))
+		return fmt.Errorf("failed to prepare allowed origins: %w", err)
 	}
 
 	p.controller = params.Controller
@@ -309,6 +309,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	if p.config.Address != "off" {
 		go p.listenHTTP()
 	}
+
+	return nil
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
@@ -583,6 +585,10 @@ func (p *Plugin) processChunk(sourceID pipeline.SourceID, readBuff []byte, event
 }
 
 func (p *Plugin) Stop() {
+	if p.server == nil {
+		return
+	}
+
 	err := p.server.Shutdown(context.Background())
 	if err != nil {
 		p.logger.Fatal("failed to shutdown http input plugin server", zap.Error(err))
