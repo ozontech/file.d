@@ -14,6 +14,7 @@ import (
 	"github.com/ozontech/file.d/e2e/file_elasticsearch"
 	"github.com/ozontech/file.d/e2e/file_es_split"
 	"github.com/ozontech/file.d/e2e/file_file"
+	"github.com/ozontech/file.d/e2e/file_file_compressed"
 	"github.com/ozontech/file.d/e2e/file_loki"
 	"github.com/ozontech/file.d/e2e/file_socket"
 	"github.com/ozontech/file.d/e2e/http_file"
@@ -209,6 +210,13 @@ func TestE2EStabilityWorkCase(t *testing.T) {
 				Address: ":9203",
 			},
 			cfgPath: "./file_socket/config_udp.yml",
+		},
+		{
+			name: "file_file_compressed",
+			e2eTest: &file_file_compressed.Config{
+				Count: 1000,
+			},
+			cfgPath: "./file_file_compressed/config.yml",
 		},
 	}
 

@@ -1,15 +1,18 @@
 package file
 
 import (
+	"errors"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
@@ -24,6 +27,7 @@ const (
 	maintenanceResultResumed = 2
 	maintenanceResultDeleted = 3
 	maintenanceResultNoop    = 4
+	maintenanceResultMoved   = 5
 )
 
 type jobProvider struct {
@@ -71,6 +75,9 @@ type Job struct {
 	curOffset    int64  // offset to not call Seek() everytime
 	tail         []byte // some data of a new line read by worker, to not seek backwards to read from line start
 
+	// compressed stream reading state
+	compressedOffset int64
+
 	ignoreEventsLE uint64 // events with seq id less or equal than this should be ignored in terms offset commitment
 	lastEventSeq   uint64
 	eofReadInfo    eofInfo // timestamp of last EOF event
@@ -88,14 +95,13 @@ type Job struct {
 }
 
 func (j *Job) seek(offset int64, whence int, hint string) (n int64) {
-	var err error
-	if !j.isCompressed {
-		n, err = j.file.Seek(offset, whence)
-		if err != nil {
-			logger.Infof("file seek error hint=%s, name=%s, err=%s", hint, j.filename, err.Error())
-		}
-	} else {
-		n = 0
+	if j.isCompressed {
+		return 0
+	}
+
+	n, err := j.file.Seek(offset, whence)
+	if err != nil {
+		logger.Infof("file seek error hint=%s, name=%s, err=%s", hint, j.filename, err.Error())
 	}
 	j.curOffset = n
 
@@ -107,6 +113,7 @@ func (j *Job) seek(offset int64, whence int, hint string) (n int64) {
 type eofInfo struct {
 	timestamp atomic.Int64
 	offset    atomic.Int64
+	size      atomic.Int64
 }
 
 func (e *eofInfo) setTimestamp(t time.Time) {
@@ -134,6 +141,14 @@ func (e *eofInfo) setOffset(offset int64) {
 
 func (e *eofInfo) getOffset() int64 {
 	return e.offset.Load()
+}
+
+func (e *eofInfo) setSize(size int64) {
+	e.size.Store(size)
+}
+
+func (e *eofInfo) getSize() int64 {
+	return e.size.Load()
 }
 
 type inodeID uint64
@@ -219,6 +234,7 @@ func NewJobProvider(config *Config, metrics *metricCollection, sugLogger *zap.Su
 
 	config.Paths.Include = jp.resolvePathsToAbs(config.Paths.Include, currentDir)
 	config.Paths.Exclude = jp.resolvePathsToAbs(config.Paths.Exclude, currentDir)
+	jp.resolveMoveToDir()
 
 	jp.watcher = NewWatcher(
 		config.WatchingDir,
@@ -240,6 +256,53 @@ func (jp *jobProvider) resolvePathsToAbs(paths []string, currentDir string) []st
 		paths[i] = filepath.Join(currentDir, pattern)
 	}
 	return paths
+}
+
+func (jp *jobProvider) resolveMoveToDir() {
+	if jp.config.MoveToDir == "" {
+		return
+	}
+	if jp.config.MoveFilenamePattern != "" {
+		if _, err := doublestar.PathMatch(jp.config.MoveFilenamePattern, "."); err != nil {
+			jp.logger.Fatalf("wrong move_filename_pattern %s: %s", jp.config.MoveFilenamePattern, err)
+		}
+	}
+
+	moveToDir, err := filepath.Abs(jp.config.MoveToDir)
+	if err != nil {
+		jp.logger.Fatalf("can't get absolute path for move_to_dir %s: %s", jp.config.MoveToDir, err)
+	}
+	moveToDir = filepath.Clean(moveToDir)
+	if err = os.MkdirAll(moveToDir, os.ModePerm); err != nil {
+		jp.logger.Fatalf("can't create move_to_dir %s: %s", moveToDir, err)
+	}
+
+	moveToDirWithSep := moveToDir + string(os.PathSeparator)
+
+	// moved files must not be read again, so an excluded move_to_dir is fine
+	moveToDirExcluded := false
+	for _, exclude := range jp.config.Paths.Exclude {
+		excludeBase, _ := doublestar.SplitPattern(exclude)
+		if strings.HasPrefix(moveToDirWithSep, filepath.Clean(excludeBase)+string(os.PathSeparator)) {
+			moveToDirExcluded = true
+			break
+		}
+	}
+
+	if !moveToDirExcluded {
+		for _, include := range jp.config.Paths.Include {
+			base, _ := doublestar.SplitPattern(include)
+			if strings.HasPrefix(moveToDirWithSep, filepath.Clean(base)+string(os.PathSeparator)) {
+				jp.logger.Fatalf(
+					"move_to_dir %s is inside watched path %s, moved files will be read again",
+					moveToDir,
+					filepath.Clean(base),
+				)
+			}
+		}
+	}
+
+	jp.config.MoveToDir = moveToDir
 }
 
 func (jp *jobProvider) start() {
@@ -411,7 +474,12 @@ func (jp *jobProvider) checkFileWasTruncated(job *Job, size int64) {
 }
 
 func isCompressed(mimeType string) bool {
-	return mimeType == "application/x-lz4"
+	switch mimeType {
+	case mimeTypeGzip, mimeTypeZstd, mimeTypeLz4:
+		return true
+	default:
+		return false
+	}
 }
 
 func (jp *jobProvider) addJob(file *os.File, stat os.FileInfo, filename string, symlink string) {
@@ -577,10 +645,6 @@ func (jp *jobProvider) tryResumeJobAndUnlock(job *Job, filename string) {
 	jp.jobsChan <- job
 }
 
-func (jp *jobProvider) continueJob(job *Job) {
-	jp.jobsChan <- job
-}
-
 func (jp *jobProvider) doneJob(job *Job) {
 	job.mu.Lock()
 	if job.isDone {
@@ -609,7 +673,12 @@ func (jp *jobProvider) truncateJob(job *Job) {
 
 	job.ignoreEventsLE = job.lastEventSeq
 
-	job.seek(0, io.SeekStart, "truncation")
+	if job.isCompressed {
+		job.compressedOffset = 0
+		job.curOffset = 0
+	} else {
+		job.seek(0, io.SeekStart, "truncation")
+	}
 
 	for _, strOff := range job.offsets {
 		job.offsets.Set(strOff.Stream, 0)
@@ -633,6 +702,35 @@ func (jp *jobProvider) saveOffsetsCyclic(duration time.Duration) {
 			time.Sleep(duration)
 		}
 	}
+}
+
+func (jp *jobProvider) canMove(job *Job) bool {
+	if jp.config.MoveToDir == "" || job.symlink != "" {
+		return false
+	}
+	if jp.config.MoveFilenamePattern == "" {
+		return true
+	}
+
+	match, err := doublestar.PathMatch(jp.config.MoveFilenamePattern, filepath.Base(job.filename))
+	if err != nil {
+		jp.logger.Errorf("wrong move_filename_pattern %s: %s", jp.config.MoveFilenamePattern, err)
+	}
+	return match
+}
+
+func (jp *jobProvider) prepareMoveDestination(filename string) (string, error) {
+	rel, err := filepath.Rel(jp.watcher.commonPath, filename)
+	if err != nil {
+		return "", err
+	}
+
+	dst := filepath.Join(jp.config.MoveToDir, rel)
+	if err := os.MkdirAll(filepath.Dir(dst), os.ModePerm); err != nil {
+		return "", err
+	}
+
+	return dst, nil
 }
 
 func (jp *jobProvider) reportStats() {
@@ -710,7 +808,8 @@ func (jp *jobProvider) maintenanceJobs() {
 	reopened := 0
 	notDone := 0
 	deleted := 0
-	errors := 0
+	moved := 0
+	errs := 0
 	for _, job := range jobs {
 		result := jp.maintenanceJob(job)
 		switch result {
@@ -722,12 +821,14 @@ func (jp *jobProvider) maintenanceJobs() {
 			notDone++
 		case maintenanceResultDeleted:
 			deleted++
+		case maintenanceResultMoved:
+			moved++
 		case maintenanceResultError:
-			errors++
+			errs++
 		}
 	}
 
-	jp.logger.Infof("file plugin maintenance stats: not done=%d, resumed=%d, reopened=%d, deleted=%d, errors=%d", notDone, resumed, reopened, deleted, errors)
+	jp.logger.Infof("file plugin maintenance stats: not done=%d, resumed=%d, reopened=%d, deleted=%d, moved=%d, errors=%d", notDone, resumed, reopened, deleted, moved, errs)
 }
 
 func (jp *jobProvider) maintenanceJob(job *Job) int {
@@ -754,15 +855,18 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 
 	offset := job.seek(0, io.SeekCurrent, "maintenance")
 
-	if stat.Size() != offset && !job.isCompressed {
+	expectedSize := offset
+	if job.isCompressed {
+		expectedSize = job.eofReadInfo.getSize()
+	}
+	if stat.Size() != expectedSize {
 		jp.tryResumeJobAndUnlock(job, filename)
-
 		return maintenanceResultResumed
 	}
 
 	// filename was changed
 	if filepath.Base(job.filename) != stat.Name() {
-		job.filename = filepath.Dir(job.filename) + stat.Name()
+		job.filename = filepath.Join(filepath.Dir(job.filename), stat.Name())
 		job.mu.Unlock()
 
 		return maintenanceResultNoop
@@ -776,8 +880,15 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 		panic("")
 	}
 
-	// todo: here we may have symlink opened, so handle it
 	file, err = os.Open(filename)
+	if err != nil {
+		// the file could be renamed, look it up by inode
+		if newPath, found := findPathByInode(filepath.Dir(filename), inode); found {
+			job.filename = newPath
+			filename = newPath
+			file, err = os.Open(newPath)
+		}
+	}
 	if err != nil {
 		jp.deleteJobAndUnlock(job)
 		jp.logger.Infof("job for a file %d:%s have been released", inode, filename)
@@ -798,6 +909,67 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 			jp.logger.Errorf("can't close file %s %v in case of different inodes", filename, err)
 		}
 		return maintenanceResultDeleted
+	}
+
+	if job.isCompressed && stat.Size() != job.eofReadInfo.getSize() {
+		job.file = file
+		jp.tryResumeJobAndUnlock(job, filename)
+		return maintenanceResultResumed
+	}
+
+	if jp.canMove(job) {
+		job.file = file
+
+		dst, err := jp.prepareMoveDestination(filename)
+		if err != nil {
+			jp.logger.Errorf("can't prepare move destination for %s: %s", filename, err)
+			job.seek(offset, io.SeekStart, "maintenance")
+			job.mu.Unlock()
+			return maintenanceResultError
+		}
+
+		if _, err := os.Stat(dst); err == nil {
+			jp.logger.Errorf("can't move file %s: destination %s already exists", filename, dst)
+			job.seek(offset, io.SeekStart, "maintenance")
+			job.mu.Unlock()
+			return maintenanceResultError
+		}
+
+		out, err := os.Create(dst)
+		if err != nil {
+			jp.logger.Errorf("can't create file %s: %s", dst, err)
+			job.seek(offset, io.SeekStart, "maintenance")
+			job.mu.Unlock()
+			return maintenanceResultError
+		}
+
+		_, err = io.Copy(out, file)
+		closeErr := out.Close()
+		if err == nil {
+			err = closeErr
+		}
+
+		if err != nil {
+			err = errors.Join(err, os.Remove(dst))
+			jp.logger.Errorf("can't copy file %s to %s: %s", filename, dst, err)
+			job.seek(offset, io.SeekStart, "maintenance")
+			job.mu.Unlock()
+			return maintenanceResultError
+		}
+
+		if err := os.Remove(filename); err != nil {
+			jp.logger.Errorf("can't remove file %s after copying to %s: %s", filename, dst, err)
+			job.seek(offset, io.SeekStart, "maintenance")
+			job.mu.Unlock()
+			return maintenanceResultError
+		}
+
+		if err := file.Close(); err != nil {
+			jp.logger.Errorf("can't close file %s after moving: %s", filename, err)
+		}
+		jp.logger.Infof("file %s moved to %s", filename, dst)
+		jp.deleteJobAndUnlock(job)
+		return maintenanceResultMoved
 	}
 
 	if jp.config.RemoveAfter_ > 0 && xtime.GetInaccurateTime().Sub(job.eofReadInfo.getTimestamp()) > jp.config.RemoveAfter_ {
@@ -844,4 +1016,26 @@ func (jp *jobProvider) deleteJobAndUnlock(job *Job) {
 
 func getInode(stat os.FileInfo) inodeID {
 	return inodeID(stat.Sys().(*syscall.Stat_t).Ino)
+}
+
+func findPathByInode(dir string, inode inodeID) (string, bool) {
+	matches, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+
+	for _, match := range matches {
+		if match.IsDir() {
+			continue
+		}
+		info, err := match.Info()
+		if err != nil {
+			continue
+		}
+		if getInode(info) == inode {
+			return filepath.Join(dir, match.Name()), true
+		}
+	}
+
+	return "", false
 }

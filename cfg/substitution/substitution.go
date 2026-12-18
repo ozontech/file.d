@@ -3,6 +3,7 @@ package substitution
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ozontech/file.d/cfg"
@@ -136,4 +137,31 @@ func ParseSubstitution(substitution string, filtersBuf []byte, logger *zap.Logge
 	}
 
 	return result, nil
+}
+
+func CloneOps(ops []SubstitutionOp) []SubstitutionOp {
+	cloned := slices.Clone(ops)
+
+	for i, op := range ops {
+		var filtersCopied bool
+
+		for j, filter := range op.Filters {
+			// RegexFilter needs its own buffer
+			re, ok := filter.(*RegexFilter)
+			if !ok {
+				continue
+			}
+
+			if !filtersCopied {
+				cloned[i].Filters = slices.Clone(op.Filters)
+				filtersCopied = true
+			}
+
+			reCopy := *re
+			reCopy.buf = nil
+			cloned[i].Filters[j] = &reCopy
+		}
+	}
+
+	return cloned
 }

@@ -69,6 +69,14 @@ const (
 	offsetsOpReset                     // * `reset` – resets an offset to the beginning of the file
 )
 
+type compressedReadMode int
+
+const (
+	// ! "compressedReadMode" #1 /`([a-z]+)`/
+	compressedReadModeRewind compressedReadMode = iota // * `rewind` – re-reads the whole compressed file from the beginning on every resume
+	compressedReadModeStream                           // * `stream` – continues from the boundary of the last complete compressed member, so the file isn't re-read. Zstd and LZ4 use only `rewind`!
+)
+
 type Paths struct {
 	Include []string `json:"include"`
 	Exclude []string `json:"exclude"`
@@ -153,10 +161,27 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
+	// > Compressed files reading mode.
+	// > @compressedReadMode|comment-list
+	CompressedReadMode  string `json:"compressed_read_mode" default:"rewind" options:"rewind|stream"` // *
+	CompressedReadMode_ compressedReadMode
+
+	// > @3@4@5@6
+	// >
 	// > After reaching EOF, the number of seconds to wait before removing the file, unless new data is written.
 	// > If not specified, files are not removed.
 	RemoveAfter  cfg.Duration `json:"remove_after" default:"0" parse:"duration"` // *
 	RemoveAfter_ time.Duration
+
+	// > @3@4@5@6
+	// >
+	// > Directory to move fully read files. Empty disables moving.
+	MoveToDir string `json:"move_to_dir" default:""` // *
+
+	// > @3@4@5@6
+	// >
+	// > Move only files whose base name matches this glob. Empty means move every fully read file.
+	MoveFilenamePattern string `json:"move_filename_pattern" default:""` // *
 
 	// > @3@4@5@6
 	// >
