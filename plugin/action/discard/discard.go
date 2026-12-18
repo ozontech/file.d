@@ -36,7 +36,8 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(_ pipeline.AnyConfig, _ *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(_ pipeline.AnyConfig, _ *pipeline.ActionPluginParams) error {
+	return nil
 }
 
 func (p *Plugin) Stop() {

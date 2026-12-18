@@ -1,6 +1,6 @@
 package cfg
 
-import "go.uber.org/zap"
+import "fmt"
 
 func isGroupsUnique(groups []int) bool {
 	uniqueGrp := make(map[int]struct{}, len(groups))
@@ -14,21 +14,21 @@ func isGroupsUnique(groups []int) bool {
 	return true
 }
 
-func VerifyGroupNumbers(groups []int, totalGroups int, logger *zap.Logger) []int {
+func VerifyGroupNumbers(groups []int, totalGroups int) ([]int, error) {
 	if !isGroupsUnique(groups) {
-		logger.Fatal("groups numbers must be unique", zap.Ints("groups_numbers", groups))
+		return nil, fmt.Errorf("groups numbers must be unique")
 	}
 
 	if len(groups) > totalGroups {
-		logger.Fatal("there are many groups", zap.Int("groups", len(groups)), zap.Int("total_groups", totalGroups))
+		return nil, fmt.Errorf("there are many groups")
 	}
 
 	for _, g := range groups {
 		if g > totalGroups || g < 0 {
-			logger.Fatal("wrong group number", zap.Int("number", g))
+			return nil, fmt.Errorf("wrong group number")
 		} else if g == 0 {
-			return []int{0}
+			return []int{0}, nil
 		}
 	}
-	return groups
+	return groups, nil
 }

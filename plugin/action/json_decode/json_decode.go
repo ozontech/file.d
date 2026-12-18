@@ -63,7 +63,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 	switch p.config.LogJSONParseErrorMode {
@@ -76,6 +76,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	default:
 		p.parseMode = logJsonParseErrorOff
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

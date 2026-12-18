@@ -2,6 +2,7 @@ package throttle
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -371,14 +372,14 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger
 
 	distrCfg := p.config.LimitDistribution.toInternal()
 	ld, err := parseLimitDistribution(distrCfg, p.config.DefaultLimit)
 	if err != nil {
-		p.logger.Fatal("can't parse limit_distribution", zap.Error(err))
+		return fmt.Errorf("can't parse limit_distribution: %w", err)
 	}
 
 	p.registerMetrics(params.MetricCtl, p.config.LimitDistribution.MetricLabels)
@@ -395,17 +396,18 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	p.format = format
 
 	limitersMu.Lock()
+	defer limitersMu.Unlock()
 	// init limitersMap only once per pipeline
 	if _, has := limiters[p.pipeline]; !has {
 		var redisOpts *xredis.Options
 		if p.config.LimiterBackend == redisBackend {
 			if p.config.RedisBackendCfg.WorkerCount < 1 {
-				p.logger.Fatalf("workers_count must be > 0, passed: %d", p.config.RedisBackendCfg.WorkerCount)
+				return fmt.Errorf("workers_count must be > 0, passed: %d", p.config.RedisBackendCfg.WorkerCount)
 			}
 
 			limitFilePath := filepath.Clean(p.config.RedisBackendCfg.LimitsFile)
 			if pipelineName, alreadyUsed := limitFiles[limitFilePath]; alreadyUsed && p.config.RedisBackendCfg.LimitsFile != "" {
-				p.logger.Fatalf(
+				return fmt.Errorf(
 					"limits file %s is already used in pipeline %s",
 					p.config.RedisBackendCfg.LimitsFile,
 					pipelineName,
@@ -440,7 +442,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 			if lmCfg.limiterCfg.limitsFile != "" {
 				err := limiters[p.pipeline].loadLimits()
 				if err != nil {
-					p.logger.Fatalf("can't load limits: %s", err.Error())
+					return fmt.Errorf("can't load limits: %w", err)
 				}
 
 				go limiters[p.pipeline].saveLimitsCyclic(p.ctx, p.config.RedisBackendCfg.LimitsSaveInterval_)
@@ -455,13 +457,12 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		go limiters[p.pipeline].maintenance(p.ctx)
 	}
 	p.limitersMap = limiters[p.pipeline]
-	limitersMu.Unlock()
 
 	for i, r := range p.config.Rules {
 		ruleDistrCfg := r.LimitDistribution.toInternal()
 		ldRule, err := parseLimitDistribution(ruleDistrCfg, r.Limit)
 		if err != nil {
-			p.logger.Fatal("can't parse rule's limit_distribution", zap.Error(err), zap.Int("rule", i))
+			return fmt.Errorf("can't parse rule's limit_distribution (rule %d): %w", i, err)
 		}
 
 		p.rules = append(p.rules, newRule(
@@ -476,6 +477,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		complexLimit{p.config.DefaultLimit, p.config.LimitKind, ld},
 		len(p.config.Rules),
 	))
+
+	return nil
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl, limitDistrMetricsLabels []string) {

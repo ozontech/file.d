@@ -122,7 +122,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.controller = params.Controller
 	p.config = config.(*Config)
 	p.isJoining = false
@@ -130,6 +130,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	p.maxEventSize = p.config.MaxEventSize
 	p.negate = p.config.Negate
 	p.logger = params.Logger
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

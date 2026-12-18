@@ -1,12 +1,13 @@
 package join_template
 
 import (
+	"fmt"
+
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/plugin/action/join"
 	"github.com/ozontech/file.d/plugin/action/join_template/template"
-	"go.uber.org/zap"
 )
 
 /*{ introduction
@@ -77,7 +78,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	logger := params.Logger.Desugar()
 	p.config = config.(*Config)
 
@@ -95,18 +96,18 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		for _, cur := range p.config.Templates {
 			result, err := template.InitTemplate(cur)
 			if err != nil {
-				logger.Fatal("failed to init join template", zap.String("name", cur), zap.Error(err))
+				return fmt.Errorf("failed to init join template %q: %w", cur, err)
 			}
 			templates = append(templates, result)
 		}
 	case oneTemplate:
 		result, err := template.InitTemplate(p.config.Template)
 		if err != nil {
-			logger.Fatal("failed to init join template", zap.String("name", p.config.Template), zap.Error(err))
+			return fmt.Errorf("failed to init join template %q: %w", p.config.Template, err)
 		}
 		templates = append(templates, result)
 	default:
-		logger.Fatal("either field 'template' or field 'templates' must be non empty")
+		return fmt.Errorf("either field 'template' or field 'templates' must be non empty")
 	}
 
 	p.templates = templates
@@ -121,7 +122,11 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	}
 
 	p.jp = &join.Plugin{}
-	p.jp.Start(jConfig, params)
+	if err := p.jp.Start(jConfig, params); err != nil {
+		return fmt.Errorf("failed to start join plugin: %w", err)
+	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

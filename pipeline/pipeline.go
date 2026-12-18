@@ -183,7 +183,7 @@ const (
 )
 
 // New creates new pipeline. Consider using `SetupHTTPHandlers` next.
-func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap.Logger) *Pipeline {
+func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap.Logger) (*Pipeline, error) {
 	metricCtl := metric.NewCtl("pipeline_"+name, registry, settings.Metric.HoldDuration, settings.Metric.MaxLabelValueLength)
 
 	var eventPool pool
@@ -193,7 +193,7 @@ func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap
 	case PoolTypeLowMem, "":
 		eventPool = newLowMemoryEventPool(settings.Capacity)
 	default:
-		logger.Fatal("unknown pool type", zap.String("pool", string(settings.Pool)))
+		return nil, fmt.Errorf("unknown pool type: %s", settings.Pool)
 	}
 
 	pipeline := &Pipeline{
@@ -237,16 +237,16 @@ func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap
 
 	pipeline.decoderType = decoder.TypeFromString(settings.Decoder)
 	if pipeline.decoderType == decoder.NO {
-		pipeline.logger.Fatal("unknown decoder", zap.String("decoder", settings.Decoder))
+		return nil, fmt.Errorf("unknown decoder: %s", settings.Decoder)
 	}
 
 	var err error
 	pipeline.decoder, err = decoder.New(pipeline.decoderType, pipeline.settings.DecoderParams)
 	if err != nil {
-		pipeline.logger.Fatal("can't create decoder", zap.String("decoder", settings.Decoder), zap.Error(err))
+		return nil, fmt.Errorf("failed to create decoder: %w", err)
 	}
 
-	return pipeline
+	return pipeline, nil
 }
 
 func (p *Pipeline) IncReadOps() {
@@ -285,12 +285,12 @@ func (p *Pipeline) setDefaultMetrics() {
 // URL `/pipelines/<pipeline_name>/<plugin_index_in_config>/<plugin_endpoint>`.
 // Input plugin has the index of zero, output plugin has the last index.
 // Actions also have the standard endpoints `/info` and `/sample`.
-func (p *Pipeline) SetupHTTPHandlers(mux *http.ServeMux) {
+func (p *Pipeline) SetupHTTPHandlers(mux *http.ServeMux) error {
 	if p.input == nil {
-		p.logger.Panic("input isn't set")
+		return fmt.Errorf("input is not set")
 	}
 	if p.router.output == nil {
-		p.logger.Panic("output isn't set")
+		return fmt.Errorf("output is not set")
 	}
 
 	prefix := "/pipelines/" + p.Name
@@ -312,17 +312,26 @@ func (p *Pipeline) SetupHTTPHandlers(mux *http.ServeMux) {
 	for hName, handler := range p.router.outputInfo.PluginStaticInfo.Endpoints {
 		mux.HandleFunc(fmt.Sprintf("%s/%d/%s", prefix, len(p.actionInfos)+1, hName), handler)
 	}
+
+	return nil
 }
 
-func (p *Pipeline) Start() {
+func (p *Pipeline) Start() error {
 	if p.input == nil {
-		p.logger.Panic("input isn't set")
+		return fmt.Errorf("input is not set") // todo: enrich log
 	}
+
 	if p.router.output == nil {
-		p.logger.Panic("output isn't set")
+		return fmt.Errorf("output is not set") // todo: enrich log
 	}
 
 	p.initProcs()
+
+	defer func() {
+		if !p.started {
+			p.Stop()
+		}
+	}()
 
 	outputParams := &OutputPluginParams{
 		PluginDefaultParams: p.actionParams,
@@ -331,11 +340,15 @@ func (p *Pipeline) Start() {
 	}
 	p.logger.Info("starting output plugin", zap.String("name", p.router.outputInfo.Type))
 
-	p.router.Start(outputParams)
+	if err := p.router.Start(outputParams); err != nil {
+		return fmt.Errorf("failed to start router: %w", err)
+	}
 
 	p.logger.Info("stating processors", zap.Int("count", len(p.Procs)))
 	for _, processor := range p.Procs {
-		processor.start(p.actionParams, p.logger.Sugar())
+		if err := processor.start(p.actionParams, p.logger.Sugar()); err != nil {
+			return fmt.Errorf("failed to start processor: %w", err)
+		}
 	}
 
 	p.logger.Info("starting input plugin", zap.String("name", p.inputInfo.Type))
@@ -345,7 +358,9 @@ func (p *Pipeline) Start() {
 		Logger:              p.logger.Sugar().Named("input").Named(p.inputInfo.Type),
 	}
 
-	p.input.Start(p.inputInfo.Config, inputParams)
+	if err := p.input.Start(p.inputInfo.Config, inputParams); err != nil {
+		return fmt.Errorf("failed to start input plugin %q: %w", p.inputInfo.Type, err)
+	}
 
 	p.streamer.start()
 
@@ -355,6 +370,8 @@ func (p *Pipeline) Start() {
 		go p.growProcs()
 	}
 	p.started = true
+
+	return nil
 }
 
 func (p *Pipeline) Stop() {

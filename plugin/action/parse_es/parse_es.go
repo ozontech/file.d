@@ -31,9 +31,11 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(_ pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(_ pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.logger = params.Logger
 	p.isStrict = params.PipelineSettings.IsStrict
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

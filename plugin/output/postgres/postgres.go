@@ -236,7 +236,7 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	p.insertErrorsMetric = ctl.RegisterCounter("output_postgres_insert_errors_total", "Total pgsql insert errors")
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger
 	p.config = config.(*Config)
@@ -244,36 +244,36 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.registerMetrics(params.MetricCtl)
 
 	if len(p.config.Columns) == 0 {
-		p.logger.Fatal("can't start plugin, no columns in config")
+		return fmt.Errorf("can't start plugin, no columns in config")
 	}
 
 	if p.config.Retry < 1 {
-		p.logger.Fatal("'retry' can't be <1")
+		return fmt.Errorf("'retry' can't be <1")
 	}
 	if p.config.Retention_ < 1 {
-		p.logger.Fatal("'retention' can't be <1")
+		return fmt.Errorf("'retention' can't be <1")
 	}
 	if p.config.DBRequestTimeout_ < 1 {
-		p.logger.Fatal("'db_request_timeout' can't be <1")
+		return fmt.Errorf("'db_request_timeout' can't be <1")
 	}
 	if p.config.DBHealthCheckPeriod_ < 1 {
-		p.logger.Fatal("'db_health_check_period' can't be <1")
+		return fmt.Errorf("'db_health_check_period' can't be <1")
 	}
 
 	queryBuilder, err := NewQueryBuilder(p.config.Columns, p.config.Table)
 	if err != nil {
-		p.logger.Fatal(err)
+		return fmt.Errorf("can't create query builder: %w", err)
 	}
 	p.queryBuilder = queryBuilder
 
 	pgCfg, err := p.parsePGConfig()
 	if err != nil {
-		p.logger.Fatalf("can't create pgsql config: %v", err)
+		return fmt.Errorf("can't create pgsql config: %w", err)
 	}
 
 	pool, err := pgxpool.ConnectConfig(p.ctx, pgCfg)
 	if err != nil {
-		p.logger.Fatalf("can't create pgsql pool: %v", err)
+		return fmt.Errorf("can't create pgsql pool: %w", err)
 	}
 	p.pool = pool
 
@@ -325,6 +325,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.cancelFunc = cancel
 
 	p.batcher.Start(ctx)
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

@@ -28,8 +28,10 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(_ pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(_ pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.controller = params.Controller
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

@@ -72,7 +72,8 @@ func TestGetStartIdx(t *testing.T) {
 			files = append(files, createFile(t, f, nil))
 		}
 		// make check
-		idx := p.getStartIdx()
+		idx, err := p.getStartIdx()
+		require.NoError(t, err)
 		assert.EqualValues(t, tc.expectedIdx, idx)
 
 		// close files.

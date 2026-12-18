@@ -1,6 +1,7 @@
 package parse_re2
 
 import (
+	"fmt"
 	"regexp"
 
 	"github.com/ozontech/file.d/cfg"
@@ -53,11 +54,17 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.registerMetrics(params.MetricCtl)
 
-	p.re = regexp.MustCompile(p.config.Re2)
+	re, err := regexp.Compile(p.config.Re2)
+	if err != nil {
+		return fmt.Errorf("can't compile regexp: %w", err)
+	}
+	p.re = re
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

@@ -56,14 +56,17 @@ func (o *offsetDB) load() (fpOffsets, error) {
 	if os.IsNotExist(err) {
 		return make(fpOffsets), nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("can't stat offsets file %s: %w", o.curOffsetsFile, err)
+	}
 
 	if info.IsDir() {
-		logger.Fatalf("can't load offsets, file %s is dir")
+		return nil, fmt.Errorf("can't load offsets, file %s is dir", o.curOffsetsFile)
 	}
 
 	content, err := os.ReadFile(o.curOffsetsFile)
 	if err != nil {
-		logger.Panicf("can't read offset file: %s", err.Error())
+		return nil, fmt.Errorf("can't read offset file: %w", err)
 	}
 
 	offsets, err := o.parse(string(content))

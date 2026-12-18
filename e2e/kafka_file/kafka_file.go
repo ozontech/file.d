@@ -53,12 +53,15 @@ func (c *Config) Send(t *testing.T) {
 		Timeout_:         10 * time.Second,
 	}
 
-	client := kafka_out.NewClient(context.Background(), config,
+	client, err := kafka_out.NewClient(context.Background(), config,
 		zap.NewNop().WithOptions(zap.WithFatalHook(zapcore.WriteThenPanic)),
 		nil,
 	)
+	if err != nil {
+		log.Fatalf("failed to create kafka client: %s", err.Error())
+	}
 	adminClient := kadm.NewClient(client)
-	_, err := adminClient.CreateTopic(context.TODO(), 1, 1, nil, c.Topics[0])
+	_, err = adminClient.CreateTopic(context.TODO(), 1, 1, nil, c.Topics[0])
 	if err != nil {
 		t.Logf("cannot create topic: %s %s", c.Topics[0], err.Error())
 	}

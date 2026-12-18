@@ -105,5 +105,9 @@ func (r *journalReader) start() error {
 }
 
 func (r *journalReader) stop() error {
+	if r.cmd == nil || r.cmd.Process == nil {
+		return nil
+	}
+
 	return r.cmd.Process.Signal(syscall.SIGTERM)
 }

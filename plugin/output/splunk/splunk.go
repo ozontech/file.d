@@ -243,7 +243,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
@@ -251,16 +251,18 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.registerMetrics(params.MetricCtl)
 
 	if p.config.ReconnectInterval_ < 1 {
-		p.logger.Fatal("'reconnect_interval' can't be <1")
+		return fmt.Errorf("'reconnect_interval' can't be <1")
 	}
 	if p.config.BanPeriod_ < 0 {
-		p.logger.Fatal("'ban_period' cant't be <0")
+		return fmt.Errorf("'ban_period' can't be <0")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 
-	p.prepareClient(ctx)
+	if err := p.prepareClient(ctx); err != nil {
+		return err
+	}
 
 	for _, cf := range p.config.CopyFields {
 		if cf.To == "" {
@@ -322,6 +324,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	)
 
 	p.batcher.Start(ctx)
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -346,7 +350,7 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	p.bannedEndpointsMetric.Set(0)
 }
 
-func (p *Plugin) prepareClient(ctx context.Context) {
+func (p *Plugin) prepareClient(ctx context.Context) error {
 	config := &xhttp.ClientConfig{
 		Endpoints:         []string{p.config.Endpoint},
 		ConnectionTimeout: p.config.RequestTimeout_,
@@ -371,8 +375,9 @@ func (p *Plugin) prepareClient(ctx context.Context) {
 	var err error
 	p.client, err = xhttp.NewClient(ctx, config)
 	if err != nil {
-		p.logger.Fatal("can't create http client", zap.Error(err))
+		return fmt.Errorf("can't create http client: %w", err)
 	}
+	return nil
 }
 
 func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) error {

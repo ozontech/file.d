@@ -12,16 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func NewTestConfig(names []string) *Config {
+func NewTestConfig(t testing.TB, names []string) *Config {
 	configFiles := make([]string, 0, len(names))
 	for _, name := range names {
 		configFiles = append(configFiles, "../testdata/config/"+name)
 	}
-	return NewConfigFromFiles(configFiles)
+	cfg, err := NewConfigFromFiles(configFiles)
+	require.NoError(t, err)
+	return cfg
 }
 
 func TestSimple(t *testing.T) {
-	c := NewTestConfig([]string{"e2e.yaml", "e2e.override.yaml"})
+	c := NewTestConfig(t, []string{"e2e.yaml", "e2e.override.yaml"})
 
 	assert.NotNil(t, c, "config loading should't return nil")
 	assert.Equal(t, 1, len(c.Pipelines), "pipelines count isn't match")

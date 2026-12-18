@@ -50,7 +50,7 @@ func TestWatcher(t *testing.T) {
 				ctl.RegisterGauge("worker", "help_test"),
 				zap.L().Sugar(),
 			)
-			w.start()
+			require.NoError(t, w.start())
 			defer w.stop()
 
 			// create, write, remove files and ensure events are only passed for creation events.
@@ -123,7 +123,7 @@ func TestWatcherPaths(t *testing.T) {
 		ctl.RegisterGauge("worker", "help_test"),
 		zap.L().Sugar(),
 	)
-	w.start()
+	require.NoError(t, w.start())
 	defer w.stop()
 
 	tests := []struct {
