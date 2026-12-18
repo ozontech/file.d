@@ -132,6 +132,16 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
+	// > Path or content of a PEM-encoded CA file used to verify the HEC endpoint certificate.
+	CACert string `json:"ca_cert"` // *
+
+	// > @3@4@5@6
+	// >
+	// > If set, the HEC endpoint TLS certificate is not verified. Use only for testing.
+	InsecureSkipVerify bool `json:"insecure_skip_verify" default:"false"` // *
+
+	// > @3@4@5@6
+	// >
 	// > Keep-alive config.
 	// >
 	// > `KeepAliveConfig` params:
@@ -358,8 +368,8 @@ func (p *Plugin) prepareClient(ctx context.Context) {
 			MaxIdleConnDuration: p.config.KeepAlive.MaxIdleConnDuration_,
 		},
 		TLS: &xhttp.ClientTLSConfig{
-			// TODO: make this configuration option and false by default
-			InsecureSkipVerify: true,
+			CACert:             p.config.CACert,
+			InsecureSkipVerify: p.config.InsecureSkipVerify,
 		},
 		Logger:                p.logger.Desugar(),
 		BannedEndpointsMetric: p.bannedEndpointsMetric,
