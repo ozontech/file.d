@@ -1,6 +1,7 @@
 package file
 
 import (
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"time"
@@ -211,7 +212,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.logger = params.Logger
 	p.params = params
 	p.config = config.(*Config)
@@ -221,11 +222,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 
 	offsetFilePath := filepath.Clean(p.config.OffsetsFile)
 	if pipelineName, alreadyUsed := offsetFiles[offsetFilePath]; alreadyUsed {
-		p.logger.Fatalf(
-			"offset file %s is already used in pipeline %s",
-			p.config.OffsetsFile,
-			pipelineName,
-		)
+		return fmt.Errorf("offset file %s is already used in pipeline %s", p.config.OffsetsFile, pipelineName)
 	} else {
 		offsetFiles[offsetFilePath] = params.PipelineName
 	}
@@ -233,14 +230,14 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	for _, pattern := range p.config.Paths.Include {
 		_, err := doublestar.PathMatch(pattern, ".")
 		if err != nil {
-			p.logger.Fatalf("wrong paths include pattern %q: %s", pattern, err.Error())
+			return fmt.Errorf("wrong paths include pattern %q: %w", pattern, err)
 		}
 	}
 
 	for _, pattern := range p.config.Paths.Exclude {
 		_, err := doublestar.PathMatch(pattern, ".")
 		if err != nil {
-			p.logger.Fatalf("wrong paths exclude pattern %q: %s", pattern, err.Error())
+			return fmt.Errorf("wrong paths exclude pattern %q: %w", pattern, err)
 		}
 	}
 
@@ -259,7 +256,11 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	InfoRegistryInstance.AddPlugin(params.PipelineName, p)
 
 	p.startWorkers()
-	p.jobProvider.start()
+	if err := p.jobProvider.start(); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
@@ -295,6 +296,10 @@ func (p *Plugin) Commit(event *pipeline.Event) {
 }
 
 func (p *Plugin) Stop() {
+	if p.jobProvider == nil {
+		return
+	}
+
 	p.logger.Infof("stopping %d workers", len(p.workers))
 	for range p.workers {
 		p.jobProvider.jobsChan <- nil

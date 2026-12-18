@@ -10,7 +10,6 @@ import (
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/plugin/action/hash/normalize"
 	insaneJSON "github.com/ozontech/insane-json"
-	"go.uber.org/zap"
 )
 
 /*{ introduction
@@ -364,7 +363,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	l := params.Logger.Desugar()
 
@@ -387,12 +386,14 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		l.Info("create normalizer")
 		n, err := p.initNormalizer()
 		if err != nil {
-			l.Fatal("can't create normalizer", zap.Error(err))
+			return fmt.Errorf("can't create normalizer: %w", err)
 		}
 		p.normalizer = n
 		normalizerCache[cacheKey] = n
 		break
 	}
+
+	return nil
 }
 
 func (p *Plugin) initNormalizer() (normalize.Normalizer, error) {

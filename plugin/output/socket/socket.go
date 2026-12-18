@@ -224,14 +224,18 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.logger = params.Logger.Desugar()
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
 	p.config = config.(*Config)
 	p.registerMetrics(params.MetricCtl)
 
-	p.buildTLSConfig()
-	p.validateDelimiter()
+	if err := p.buildTLSConfig(); err != nil {
+		return err
+	}
+	if err := p.validateDelimiter(); err != nil {
+		return err
+	}
 
 	batcherOpts := pipeline.BatcherOptions{
 		PipelineName:        params.PipelineName,
@@ -280,6 +284,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.cancel = cancel
 
 	p.batcher.Start(ctx)
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -299,22 +305,24 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	)
 }
 
-func (p *Plugin) buildTLSConfig() {
+func (p *Plugin) buildTLSConfig() error {
 	if p.config.Network != networkTCP || p.config.CACert == "" || p.config.PrivateKey == "" {
-		return
+		return nil
 	}
 	tlsBuilder := xtls.NewConfigBuilder()
 	if err := tlsBuilder.AppendX509KeyPair(p.config.CACert, p.config.PrivateKey); err != nil {
-		p.logger.Fatal("can't build TLS config", zap.Error(err))
+		return fmt.Errorf("can't build TLS config: %w", err)
 	}
 	p.tlsConfig = tlsBuilder.Build()
+	return nil
 }
 
-func (p *Plugin) validateDelimiter() {
+func (p *Plugin) validateDelimiter() error {
 	if len(p.config.Delimiter) != 1 {
-		p.logger.Fatal("delimiter must be exactly 1 byte", zap.String("delimiter", p.config.Delimiter))
+		return fmt.Errorf("delimiter must be exactly 1 byte: %q", p.config.Delimiter)
 	}
 	p.config.Delimiter_ = p.config.Delimiter[0]
+	return nil
 }
 
 func (p *Plugin) maintenance(workerData *pipeline.WorkerData) {

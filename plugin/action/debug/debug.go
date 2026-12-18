@@ -96,12 +96,14 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(anyConfig pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(anyConfig pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = anyConfig.(*Config)
 	p.pipelineAction = fmt.Sprintf("%s_%d", params.PipelineName, params.Index)
 
 	lg := params.Logger.Desugar()
 	p.setupLogger(lg, p.config)
+
+	return nil
 }
 
 func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {

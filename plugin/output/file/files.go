@@ -1,6 +1,7 @@
 package file
 
 import (
+	"fmt"
 	"sync"
 
 	"github.com/ozontech/file.d/logger"
@@ -42,13 +43,17 @@ func (p *Plugins) out(event *pipeline.Event, selector pipeline.PluginSelector) {
 }
 
 // Start runs all plugins.
-func (p *Plugins) Start(starterData pipeline.PluginsStarterMap) {
+func (p *Plugins) Start(starterData pipeline.PluginsStarterMap) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	for plugName, plug := range p.plugins {
-		plug.Start(starterData[plugName].Config, starterData[plugName].Params)
+		if err := plug.Start(starterData[plugName].Config, starterData[plugName].Params); err != nil {
+			return fmt.Errorf("can't start plugin %q: %w", plugName, err)
+		}
 	}
+
+	return nil
 }
 
 // Stop stops all plugins (very useful comment).

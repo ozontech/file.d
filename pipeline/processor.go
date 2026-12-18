@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 
 	"github.com/ozontech/file.d/logger"
@@ -104,18 +105,21 @@ func newProcessor(
 	return processor
 }
 
-func (p *processor) start(params PluginDefaultParams, log *zap.SugaredLogger) {
+func (p *processor) start(params PluginDefaultParams, log *zap.SugaredLogger) error {
 	for i, action := range p.actions {
 		actionInfo := p.actionInfos[i]
-		action.Start(actionInfo.PluginStaticInfo.Config, &ActionPluginParams{
+		if err := action.Start(actionInfo.PluginStaticInfo.Config, &ActionPluginParams{
 			PluginDefaultParams: params,
 			Controller:          p,
 			Logger:              log.Named("action").Named(actionInfo.Type),
 			Index:               i,
-		})
+		}); err != nil {
+			return fmt.Errorf("failed to start action %q: %w", actionInfo.Type, err)
+		}
 	}
 
 	go p.process()
+	return nil
 }
 
 func (p *processor) process() {

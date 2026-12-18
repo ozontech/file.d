@@ -155,7 +155,9 @@ func (p *Plugin) startPlugins(params *pipeline.OutputPluginParams, outPlugCount 
 		starterMap[bucketName] = starterData
 	}
 
-	p.outPlugins.Start(starterMap)
+	if err := p.outPlugins.Start(starterMap); err != nil {
+		return err
+	}
 
 	return nil
 }

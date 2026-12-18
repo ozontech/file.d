@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/ozontech/file.d/cfg"
@@ -10,7 +11,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func NewClient(ctx context.Context, c *Config, l *zap.Logger, s Consumer, tokenSource xoauth.TokenSource) *kgo.Client {
+func NewClient(ctx context.Context, c *Config, l *zap.Logger, s Consumer, tokenSource xoauth.TokenSource) (*kgo.Client, error) {
 	opts := cfg.GetKafkaClientOptions(c, l, tokenSource)
 	opts = append(opts, []kgo.Opt{
 		kgo.ConsumerGroup(c.ConsumerGroup),
@@ -51,7 +52,7 @@ func NewClient(ctx context.Context, c *Config, l *zap.Logger, s Consumer, tokenS
 
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
-		l.Fatal("can't create kafka client", zap.Error(err))
+		return nil, fmt.Errorf("can't create kafka client: %w", err)
 	}
 
 	pingCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -59,8 +60,9 @@ func NewClient(ctx context.Context, c *Config, l *zap.Logger, s Consumer, tokenS
 
 	err = client.Ping(pingCtx)
 	if err != nil {
-		l.Fatal("can't connect to kafka", zap.Error(err))
+		client.Close()
+		return nil, fmt.Errorf("can't connect to kafka: %w", err)
 	}
 
-	return client
+	return client, nil
 }

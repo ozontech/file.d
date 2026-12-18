@@ -125,10 +125,13 @@ func (c *Config) Configure(t *testing.T, _ *cfg.Config, _ string) {
 					config.ClientCert = "./kafka_auth/certs/client_cert.pem"
 				}
 
-				kafka_out.NewClient(context.Background(), config,
+				_, err := kafka_out.NewClient(context.Background(), config,
 					zap.NewNop().WithOptions(zap.WithFatalHook(zapcore.WriteThenPanic)),
 					nil,
 				)
+				if err != nil {
+					panic(err)
+				}
 			},
 			func() {
 				config := &kafka_in.Config{
@@ -156,10 +159,13 @@ func (c *Config) Configure(t *testing.T, _ *cfg.Config, _ string) {
 					config.ClientCert = "./kafka_auth/certs/client_cert.pem"
 				}
 
-				kafka_in.NewClient(context.Background(), config,
+				_, err := kafka_in.NewClient(context.Background(), config,
 					zap.NewNop().WithOptions(zap.WithFatalHook(zapcore.WriteThenPanic)),
 					Consumer{}, nil,
 				)
+				if err != nil {
+					panic(err)
+				}
 			},
 		}
 

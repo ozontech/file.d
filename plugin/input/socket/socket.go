@@ -3,6 +3,7 @@ package socket
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -133,7 +134,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.logger = params.Logger.Desugar()
 	p.config = config.(*Config)
 	p.controller = params.Controller
@@ -179,11 +180,10 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	case networkUdp:
 		pc, err = net.ListenPacket(p.config.Network, p.config.Address)
 	default:
-		p.logger.Fatal("unknown network type")
+		return fmt.Errorf("unknown network type: %s", p.config.Network)
 	}
 	if err != nil {
-		p.logger.Fatal("can't start listen", zap.Error(err),
-			zap.String("network", p.config.Network), zap.String("address", p.config.Address))
+		return fmt.Errorf("can't start listen: %w", err)
 	}
 
 	p.logger.Info("start listen", zap.String("network", p.config.Network), zap.String("address", p.config.Address))
@@ -192,6 +192,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	} else {
 		go p.listenPacket(pc)
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

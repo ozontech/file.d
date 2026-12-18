@@ -47,10 +47,17 @@ func (r *Router) IsDeadQueueAvailable() bool {
 	return r.deadQueue != nil
 }
 
-func (r *Router) Start(params *OutputPluginParams) {
+func (r *Router) Start(params *OutputPluginParams) error {
 	params.Router = r
-	r.output.Start(r.outputInfo.Config, params)
-	if r.IsDeadQueueAvailable() {
-		r.deadQueue.Start(r.deadQueueInfo.Config, params)
+	if err := r.output.Start(r.outputInfo.Config, params); err != nil {
+		return err
 	}
+
+	if r.IsDeadQueueAvailable() {
+		if err := r.deadQueue.Start(r.deadQueueInfo.Config, params); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

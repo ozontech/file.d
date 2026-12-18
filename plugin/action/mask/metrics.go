@@ -1,6 +1,7 @@
 package mask
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/ozontech/file.d/metric"
@@ -8,26 +9,26 @@ import (
 	"go.uber.org/zap"
 )
 
-func (p *Plugin) makeMetric(ctl *metric.Ctl, name, help string, labels ...string) *metric.CounterVec {
+func (p *Plugin) makeMetric(ctl *metric.Ctl, name, help string, labels ...string) (*metric.CounterVec, error) {
 	if name == "" {
-		return nil
+		return nil, nil
 	}
 
 	uniq := make(map[string]struct{})
 	labelNames := make([]string, 0, len(labels))
 	for _, label := range labels {
 		if label == "" {
-			p.logger.Fatal("empty label name")
+			return nil, fmt.Errorf("empty label name")
 		}
 		if _, ok := uniq[label]; ok {
-			p.logger.Fatal("metric labels must be unique")
+			return nil, fmt.Errorf("metric labels must be unique")
 		}
 		uniq[label] = struct{}{}
 
 		labelNames = append(labelNames, label)
 	}
 
-	return ctl.RegisterCounterVec(name, help, labelNames...)
+	return ctl.RegisterCounterVec(name, help, labelNames...), nil
 }
 
 func (p *Plugin) applyMaskMetric(mask *Mask, event *pipeline.Event, delta uint64) {

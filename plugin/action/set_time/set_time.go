@@ -48,7 +48,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 
 	format, err := xtime.ParseFormatName(p.config.Format)
@@ -58,6 +58,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams
 	}
 
 	p.config.Format_ = format
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

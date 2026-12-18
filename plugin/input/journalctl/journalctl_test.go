@@ -42,7 +42,10 @@ func setOutput(p *pipeline.Pipeline, out func(event *pipeline.Event)) {
 }
 
 func TestPipeline(t *testing.T) {
-	p := test.NewPipeline(nil, "passive")
+	p, err := test.NewPipeline(nil, "passive")
+	if err != nil {
+		t.Fatal(err)
+	}
 	const lines = 10
 	config := &Config{OffsetsFile: filepath.Join(t.TempDir(), "offset.yaml"), MaxLines: lines}
 	test.NewConfig(config, nil)
@@ -95,7 +98,10 @@ func TestOffsets(t *testing.T) {
 	mu := sync.Mutex{}
 
 	for range iters {
-		p := test.NewPipeline(nil, "passive")
+		p, err := test.NewPipeline(nil, "passive")
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		wg := sync.WaitGroup{}
 		wg.Add(lines)

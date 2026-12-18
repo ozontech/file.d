@@ -1,6 +1,7 @@
 package file
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,13 +44,13 @@ func NewWatcher(
 	}
 }
 
-func (w *watcher) start() {
+func (w *watcher) start() error {
 	for i, pattern := range w.paths.Include {
 		// /var/lib/docker/containers/**/*-json.log -> /var/lib/docker/containers
 		basePattern, _ := doublestar.SplitPattern(pattern)
 		allLinksResolvedPath, err := resolvePathLinks(basePattern)
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("can't resolve path links for pattern %q: %w", pattern, err)
 		}
 		w.paths.Include[i] = strings.Replace(w.paths.Include[i], basePattern, allLinksResolvedPath, 1)
 		w.basePaths = append(w.basePaths, allLinksResolvedPath)
@@ -60,7 +61,7 @@ func (w *watcher) start() {
 		basePattern, _ := doublestar.SplitPattern(pattern)
 		allLinksResolvedPath, err := resolvePathLinks(basePattern)
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("can't resolve path links for pattern %q: %w", pattern, err)
 		}
 		w.paths.Exclude[i] = strings.Replace(w.paths.Exclude[i], basePattern, allLinksResolvedPath, 1)
 	}
@@ -83,13 +84,15 @@ func (w *watcher) start() {
 	err := notify.Watch(filepath.Join(w.commonPath, "..."), eventsCh, events...)
 	if err != nil {
 		w.logger.Warnf("can't create fs watcher: %s", err.Error())
-		return
+		return err
 	}
 	w.notifyChannelLengthMetric.Set(float64(len(w.watcherCh)))
 
 	go w.watch()
 
 	w.tryAddPath(w.commonPath)
+
+	return nil
 }
 
 func commonPathPrefix(paths []string) string {

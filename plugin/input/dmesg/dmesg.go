@@ -3,6 +3,7 @@
 package dmesg
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/euank/go-kmsg-parser/v3/kmsgparser"
@@ -54,7 +55,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.logger = params.Logger
 	p.config = config.(*Config)
 	p.controller = params.Controller
@@ -68,12 +69,14 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 
 	parser, err := kmsgparser.NewParser()
 	if err != nil {
-		p.logger.Fatalf("can't create kmsg parser: %s", err.Error())
+		return fmt.Errorf("can't create kmsg parser: %w", err)
 	}
 
 	p.parser = parser
 
 	go p.read()
+
+	return nil
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
@@ -123,6 +126,10 @@ func (p *Plugin) read() {
 }
 
 func (p *Plugin) Stop() {
+	if p.parser == nil {
+		return
+	}
+
 	if err := p.parser.Close(); err != nil {
 		p.logger.Error("can't close parser: %s", err.Error())
 	}

@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/ozontech/file.d/cfg"
@@ -291,7 +292,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
@@ -300,13 +301,13 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.ctx, p.cancelFunc = context.WithCancel(context.Background())
 
 	if p.config.Retention_ < 1 {
-		p.logger.Fatal("'retention' can't be <1")
+		return fmt.Errorf("'retention' can't be <1")
 	}
 
 	var err error
 	p.encoder, err = encoder.NewEncoder(p.config.Encoding)
 	if err != nil {
-		p.logger.Fatal("can't create encoder", zap.Error(err))
+		return fmt.Errorf("can't create encoder: %w", err)
 	}
 
 	p.logger.Info("starting",
@@ -316,10 +317,13 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 
 	p.tokenSource, err = cfg.GetKafkaClientOAuthTokenSource(p.ctx, p.config)
 	if err != nil {
-		p.logger.Fatal("can't create oauth token source", zap.Error(err))
+		return fmt.Errorf("can't create oauth token source: %w", err)
 	}
 
-	p.client = NewClient(p.ctx, p.config, p.logger, p.tokenSource)
+	p.client, err = NewClient(p.ctx, p.config, p.logger, p.tokenSource)
+	if err != nil {
+		return err
+	}
 
 	batcherOpts := pipeline.BatcherOptions{
 		PipelineName:   params.PipelineName,
@@ -365,6 +369,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	)
 
 	p.batcher.Start(p.ctx)
+
+	return nil
 }
 
 func (p *Plugin) Out(event *pipeline.Event) {
