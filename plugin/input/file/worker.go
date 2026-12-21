@@ -1,8 +1,8 @@
 package file
 
 import (
-	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"math"
 	"mime"
@@ -67,6 +67,7 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 		skipLine := job.shouldSkip.Load()
 		lastOffset := job.curOffset
 		compressedOffset := job.compressedOffset
+		memberBytesRead := job.memberBytesRead
 
 		// copying is required due to sending to the `controller.In` to avoid a race
 		// see [TestParallelOffsetsGetSet]
@@ -110,9 +111,10 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			}
 
 			stream = &gzipStream{
-				file: file,
-				pos:  compressedOffset,
-				size: stat.Size(),
+				file:             file,
+				compressedOffset: compressedOffset,
+				size:             stat.Size(),
+				memberBytesRead:  memberBytesRead,
 			}
 			reader = stream
 		} else if job.isCompressed {
@@ -172,11 +174,15 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			n, err := reader.Read(readBuf)
 			controller.IncReadOps()
 			if err != nil {
-				if (!job.isCompressed && err == io.EOF) || n == 0 {
+				if stream != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+					logger.Warnf("can't read gzip member %s at byte %d: %s", sourceName, stream.compressedOffset, err)
+					break
+				}
+				if (!job.isCompressed && errors.Is(err, io.EOF)) || n == 0 {
 					// cause lz4reader can return EOF and n > 0
 					break
 				}
-				if !(job.isCompressed && (err == io.EOF || err == io.ErrUnexpectedEOF)) {
+				if !(job.isCompressed && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))) {
 					logger.Fatalf("file %d:%s read error, %s read=%d", sourceID, sourceName, err.Error(), n)
 				}
 			}
@@ -240,7 +246,8 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 		job.mu.Lock()
 		job.curOffset = lastOffset + readTotal
 		if stream != nil {
-			job.compressedOffset = stream.pos
+			job.compressedOffset = stream.compressedOffset
+			job.memberBytesRead = stream.memberBytesRead
 		}
 		job.mu.Unlock()
 
@@ -397,51 +404,6 @@ func (m metaInformation) GetCacheKey() uint64 {
 		m.symlink,
 		strconv.FormatUint(m.inode, 10),
 	)
-}
-
-type gzipStream struct {
-	file io.ReaderAt
-	pos  int64
-	size int64 // file size at the start of this pass
-
-	br    bufio.Reader
-	gz    gzip.Reader
-	batch bytes.Buffer
-}
-
-func (s *gzipStream) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-
-	for s.batch.Len() == 0 {
-		if s.pos >= s.size {
-			return 0, io.EOF
-		}
-
-		src := io.NewSectionReader(s.file, s.pos, s.size-s.pos)
-		s.br.Reset(src)
-		if err := s.gz.Reset(&s.br); err != nil {
-			return 0, err
-		}
-		s.gz.Multistream(false)
-
-		if _, err := s.batch.ReadFrom(&s.gz); err != nil {
-			s.batch.Reset()
-			return 0, err
-		}
-
-		bytesRead, err := src.Seek(0, io.SeekCurrent)
-		if err != nil {
-			s.batch.Reset()
-			return 0, err
-		}
-
-		// Exclude bytes buffered from subsequent gzip members.
-		s.pos += bytesRead - int64(s.br.Buffered())
-	}
-
-	return s.batch.Read(p)
 }
 
 /*{ meta-params

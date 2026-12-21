@@ -77,6 +77,7 @@ type Job struct {
 
 	// compressed stream reading state
 	compressedOffset int64
+	memberBytesRead  int64
 
 	ignoreEventsLE uint64 // events with seq id less or equal than this should be ignored in terms offset commitment
 	lastEventSeq   uint64
@@ -94,9 +95,9 @@ type Job struct {
 	mu *sync.Mutex
 }
 
-func (j *Job) seek(offset int64, whence int, hint string) (n int64) {
+func (j *Job) seek(offset int64, whence int, hint string) {
 	if j.isCompressed {
-		return 0
+		return
 	}
 
 	n, err := j.file.Seek(offset, whence)
@@ -104,8 +105,6 @@ func (j *Job) seek(offset int64, whence int, hint string) (n int64) {
 		logger.Infof("file seek error hint=%s, name=%s, err=%s", hint, j.filename, err.Error())
 	}
 	j.curOffset = n
-
-	return n
 }
 
 // eofInfo tracks end-of-file state for read operations.
@@ -466,9 +465,16 @@ func (jp *jobProvider) refreshFile(stat os.FileInfo, filename string, symlink st
 }
 
 func (jp *jobProvider) checkFileWasTruncated(job *Job, size int64) {
-	lastOffset := job.seek(0, io.SeekCurrent, "check file truncation")
+	if job.isCompressed {
+		return
+	}
 
-	if lastOffset > size {
+	job.mu.Lock()
+	job.seek(0, io.SeekCurrent, "check file truncation")
+	truncated := job.curOffset > size
+	job.mu.Unlock()
+
+	if truncated {
 		jp.truncateJob(job)
 	}
 }
@@ -570,16 +576,16 @@ func sourceIDByStat(s os.FileInfo, symlink string) pipeline.SourceID {
 func (jp *jobProvider) initJobOffset(operation offsetsOp, job *Job) {
 	switch operation {
 	case offsetsOpTail:
-		offset := job.seek(0, io.SeekEnd, "job initialization")
+		job.seek(0, io.SeekEnd, "job initialization")
 
-		if offset == 0 {
+		if job.curOffset == 0 {
 			return
 		}
 
 		// current offset may be in the middle of an event, so worker skips data to the next line
 		// by applying this offset it'll guarantee that full log won't be skipped
 		magicOffset := int64(-1)
-		_ = job.seek(magicOffset, io.SeekEnd, "job initialization")
+		job.seek(magicOffset, io.SeekEnd, "job initialization")
 		job.shouldSkip.Store(true)
 
 	case offsetsOpReset:
@@ -675,6 +681,7 @@ func (jp *jobProvider) truncateJob(job *Job) {
 
 	if job.isCompressed {
 		job.compressedOffset = 0
+		job.memberBytesRead = 0
 		job.curOffset = 0
 	} else {
 		job.seek(0, io.SeekStart, "truncation")
@@ -853,9 +860,9 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 		return maintenanceResultError
 	}
 
-	offset := job.seek(0, io.SeekCurrent, "maintenance")
+	job.seek(0, io.SeekCurrent, "maintenance")
 
-	expectedSize := offset
+	expectedSize := job.curOffset
 	if job.isCompressed {
 		expectedSize = job.eofReadInfo.getSize()
 	}
@@ -920,48 +927,44 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 	if jp.canMove(job) {
 		job.file = file
 
-		dst, err := jp.prepareMoveDestination(filename)
-		if err != nil {
-			jp.logger.Errorf("can't prepare move destination for %s: %s", filename, err)
-			job.seek(offset, io.SeekStart, "maintenance")
+		moveErr := func(format string, args ...any) int {
+			jp.logger.Errorf(format, args...)
+			job.seek(job.curOffset, io.SeekStart, "maintenance")
 			job.mu.Unlock()
 			return maintenanceResultError
+		}
+
+		dst, err := jp.prepareMoveDestination(filename)
+		if err != nil {
+			return moveErr("can't prepare move destination for %s: %s", filename, err)
 		}
 
 		if _, err := os.Stat(dst); err == nil {
-			jp.logger.Errorf("can't move file %s: destination %s already exists", filename, dst)
-			job.seek(offset, io.SeekStart, "maintenance")
-			job.mu.Unlock()
-			return maintenanceResultError
+			return moveErr("can't move file %s: destination %s already exists", filename, dst)
 		}
 
-		out, err := os.Create(dst)
+		err = os.Rename(filename, dst)
+		if errors.Is(err, syscall.EXDEV) {
+			var out *os.File
+			out, err = os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err == nil {
+				_, err = io.Copy(out, file)
+				if err == nil {
+					// Restore the original permissions
+					err = out.Chmod(stat.Mode().Perm())
+				}
+
+				err = errors.Join(err, out.Close())
+				if err != nil {
+					err = errors.Join(err, os.Remove(dst))
+				} else {
+					err = os.Remove(filename)
+				}
+			}
+		}
+
 		if err != nil {
-			jp.logger.Errorf("can't create file %s: %s", dst, err)
-			job.seek(offset, io.SeekStart, "maintenance")
-			job.mu.Unlock()
-			return maintenanceResultError
-		}
-
-		_, err = io.Copy(out, file)
-		closeErr := out.Close()
-		if err == nil {
-			err = closeErr
-		}
-
-		if err != nil {
-			err = errors.Join(err, os.Remove(dst))
-			jp.logger.Errorf("can't copy file %s to %s: %s", filename, dst, err)
-			job.seek(offset, io.SeekStart, "maintenance")
-			job.mu.Unlock()
-			return maintenanceResultError
-		}
-
-		if err := os.Remove(filename); err != nil {
-			jp.logger.Errorf("can't remove file %s after copying to %s: %s", filename, dst, err)
-			job.seek(offset, io.SeekStart, "maintenance")
-			job.mu.Unlock()
-			return maintenanceResultError
+			return moveErr("can't move file %s to %s: %s", filename, dst, err)
 		}
 
 		if err := file.Close(); err != nil {
@@ -987,7 +990,7 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 
 	// seek to saved offset
 	job.file = file
-	job.seek(offset, io.SeekStart, "maintenance")
+	job.seek(job.curOffset, io.SeekStart, "maintenance")
 
 	job.mu.Unlock()
 
