@@ -60,7 +60,7 @@ func (f *CutFilter) compareArgs(args []any) error {
 	wantCount := args[1].(int)
 	gotCount := f.count
 	if wantCount != gotCount {
-		return fmt.Errorf("wrong cut filter count, want=%q got=%q", wantCount, gotCount)
+		return fmt.Errorf("wrong cut filter count, want=%d got=%d", wantCount, gotCount)
 	}
 	return nil
 }

@@ -31,6 +31,18 @@ If no match is found, the input is unchanged.
 + `cut filter` - `cut(mode string, count int)`, cut `count` data bytes.
 Available modes are `first` - cut first `count` bytes, `last` - cut last `count` bytes.
 
++ `split_join filter` - `split_join(mode string, delimiter string[, itemSeparator string])` keeps the text on one side of a delimiter.
+`before` and `after` use the first occurrence. `before_last` and `after_last` use the last one.
+The filter excludes the matched delimiter and returns an empty string if it is missing.
+Both `delimiter` and `itemSeparator` are non-empty literal strings.
+Without `itemSeparator`, the filter preserves whitespace in the selected text.
+
+  With `itemSeparator`, the filter splits the field into items and trims leading and trailing whitespace from both parts of each item.
+  It joins the selected parts with the same separator in their original order.
+  If any item lacks the delimiter or either part is empty after trimming, the entire result is empty.
+  The filter treats the parts as text and preserves values such as `02` and `x`.
+  Consecutive steps with the same item separator run in one pass unless the separator can overlap itself, as in `;;`.
+
 + `replace filter` - `replace(old string, new string, count int)`, replaces the first `count` non-overlapping instances of `old` by `new`.
 If `count < 0`, there is no limit on the number of replacements.
 
@@ -134,6 +146,32 @@ Data: `{"message":"some looooooooooooong data"}`
 Substitution: `message: ${message|cut("last",5)}`
 
 Result: `{"message":" data"}`
+
+**Example split_join on a single value**
+
+For `{"path":"team/api/v2"}`, `${path|split_join("before", "/")}` returns `team`.
+Changing the mode selects a different part of the path.
+
+| Mode | Result |
+| --- | --- |
+| `before` | `team` |
+| `after` | `api/v2` |
+| `before_last` | `team/api` |
+| `after_last` | `v2` |
+
+**Example split_join on a list**
+
+Given `{"request":"partitionSizes=[orders-02=4, user-events-x=foo]"}`, the first two filters extract the text between the brackets.
+The next two filters take the key before `=` and keep the text after its last `-` for each item.
+
+```yaml
+- type: modify
+  _skip_empty: "true"
+  partition: '${request|split_join("after", "partitionSizes=[")|split_join("before", "]")|split_join("before", "=", ",")|split_join("after_last", "-", ",")}'
+```
+
+This adds `"partition":"02,x"`. For `partitionSizes=[orders-02=4,bad=3]`, the second key lacks a hyphen,
+so the result is empty and `_skip_empty` leaves `partition` unchanged.
 
 **Example replace #1**
 
