@@ -6,7 +6,6 @@ import (
 	"regexp"
 
 	"github.com/ozontech/file.d/cfg"
-	"go.uber.org/zap"
 )
 
 type RegexFilter struct {
@@ -104,7 +103,7 @@ func (r *RegexFilter) compareArgs(args []any) error {
 	return nil
 }
 
-func parseRegexFilter(data string, offset int, logger *zap.Logger) (FieldFilter, int, error) {
+func parseRegexFilter(data string, offset int) (FieldFilter, int, error) {
 	expArgsCntMin := 4
 	expArgsCntMax := 5
 	filterEndPos := -1

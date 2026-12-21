@@ -92,7 +92,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 
 		// if there are field filters in substitutions, they will have single buffer for all
 		// substitution ops in this plugin
-		ops, err := substitution.ParseSubstitution(value, filtersBuf, p.logger)
+		ops, err := substitution.ParseSubstitution(value, filtersBuf)
 		if err != nil {
 			return fmt.Errorf("can't parse substitution: %w", err)
 		}

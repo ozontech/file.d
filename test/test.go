@@ -68,7 +68,9 @@ func startCasePipeline(act func(pipeline *pipeline.Pipeline), out func(event *pi
 			out(event)
 		}
 	})
-	p.Start()
+	if err := p.Start(); err != nil {
+		panic(err)
+	}
 
 	act(p)
 
@@ -186,7 +188,9 @@ func NewPipeline(actions []*pipeline.ActionPluginStaticInfo, pipelineOpts ...str
 	}
 
 	if !passive {
-		p.Start()
+		if err := p.Start(); err != nil {
+			panic(err)
+		}
 	}
 
 	return p, nil

@@ -880,7 +880,10 @@ func (p *Pipeline) expandProcs() {
 	for x := 1; x <= int(to-from); x++ {
 		proc := p.newProc(p.Procs[from-1].id + x)
 		p.Procs = append(p.Procs, proc)
-		proc.start(p.actionParams, p.logger.Sugar())
+		if err := proc.start(p.actionParams, p.logger.Sugar()); err != nil {
+			p.OnCriticalError(fmt.Errorf("failed to start processor #%d: %w", proc.id, err))
+			return
+		}
 	}
 
 	p.procCount.Swap(to)

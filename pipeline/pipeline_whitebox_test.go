@@ -1,6 +1,8 @@
 package pipeline
 
 import (
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"go.uber.org/zap"
 )
 
@@ -16,8 +19,8 @@ import (
 type TestInputPlugin struct{}
 
 func (p *TestInputPlugin) Start(_ AnyConfig, _ *InputPluginParams) error { return nil }
-func (p *TestInputPlugin) Stop()                                   {}
-func (p *TestInputPlugin) Commit(_ *Event)                         {}
+func (p *TestInputPlugin) Stop()                                         {}
+func (p *TestInputPlugin) Commit(_ *Event)                               {}
 func (p *TestInputPlugin) PassEvent(_ *Event) bool {
 	return true
 }
@@ -307,4 +310,73 @@ func TestSuggestDecoder(t *testing.T) {
 			require.Equal(t, tCase.expectedType, p.decoderType)
 		})
 	}
+}
+
+type failStartActionPlugin struct{}
+
+func (p *failStartActionPlugin) Start(_ AnyConfig, _ *ActionPluginParams) error {
+	return errors.New("start boom")
+}
+
+func (p *failStartActionPlugin) Stop() {}
+
+func (p *failStartActionPlugin) Do(_ *Event) ActionResult {
+	return ActionPass
+}
+
+type criticalErrorSpy struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (s *criticalErrorSpy) OnCriticalError(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err == nil {
+		s.err = err
+	}
+}
+
+func (s *criticalErrorSpy) Error() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+func TestExpandProcsStartErrorCallsOnCriticalError(t *testing.T) {
+	t.Parallel()
+
+	p, err := New("test", &Settings{
+		Capacity: 5,
+		Decoder:  "json",
+		Metric: &MetricSettings{
+			HoldDuration:        DefaultMetricHoldDuration,
+			MaxLabelValueLength: DefaultMetricMaxLabelValueLength,
+		},
+	}, prometheus.NewRegistry(), zap.NewNop())
+	require.NoError(t, err)
+
+	spy := &criticalErrorSpy{}
+	p.SetCriticalErrorHandler(spy)
+
+	p.actionInfos = []*ActionPluginStaticInfo{
+		{
+			PluginStaticInfo: &PluginStaticInfo{
+				Type:    "fail_start",
+				Factory: func() (AnyPlugin, AnyConfig) { return &failStartActionPlugin{}, nil },
+			},
+		},
+	}
+
+	p.procCount = &atomic.Int32{}
+	p.procCount.Store(1)
+	p.activeProcs = &atomic.Int32{}
+	p.Procs = []*processor{p.newProc(0)}
+
+	p.expandProcs()
+
+	require.Error(t, spy.Error())
+	require.Contains(t, spy.Error().Error(), "failed to start processor #1")
+	require.True(t, p.shouldStop.Load())
+	require.Equal(t, int32(1), p.procCount.Load())
 }

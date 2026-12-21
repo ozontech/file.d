@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/ozontech/file.d/cfg"
-	"go.uber.org/zap"
 )
 
 type SubstitutionOpKind int
@@ -71,7 +70,7 @@ type SubstitutionOp struct {
 	Filters []FieldFilter
 }
 
-func ParseSubstitution(substitution string, filtersBuf []byte, logger *zap.Logger) ([]SubstitutionOp, error) {
+func ParseSubstitution(substitution string, filtersBuf []byte) ([]SubstitutionOp, error) {
 	var err error
 	result := make([]SubstitutionOp, 0)
 	tail := ""
@@ -107,7 +106,7 @@ func ParseSubstitution(substitution string, filtersBuf []byte, logger *zap.Logge
 			if pipe != -1 {
 				pipe += pos + 2 // correct pipe pos in substitution
 				selectorEnd = pipe
-				filterOps, err = parseFilterOps(substitution, pipe, end, filtersBuf, logger)
+				filterOps, err = parseFilterOps(substitution, pipe, end, filtersBuf)
 				if err != nil {
 					return nil, err
 				}

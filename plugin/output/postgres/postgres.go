@@ -101,9 +101,9 @@ type Plugin struct {
 	config     *Config
 
 	criticalErrorHandler pipeline.CriticalErrorHandler
-	batcher    *pipeline.RetriableBatcher
-	ctx        context.Context
-	cancelFunc context.CancelFunc
+	batcher              *pipeline.RetriableBatcher
+	ctx                  context.Context
+	cancelFunc           context.CancelFunc
 
 	queryBuilder PgQueryBuilder
 	pool         PgxIface

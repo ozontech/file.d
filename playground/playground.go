@@ -115,7 +115,10 @@ func (h *playground) Play(ctx context.Context, req PlayRequest) (PlayResponse, e
 		return PlayResponse{}, fatalErr
 	}
 
-	p.Start()
+	if err = p.Start(); err != nil {
+		fatalErr = err
+	}
+
 	if fatalErr != nil {
 		return PlayResponse{}, fatalErr
 	}
