@@ -115,6 +115,5 @@ func TestHandlerBadRequest(t *testing.T) {
 		`do actions: wrong config for action 0/convert_date in pipeline "playground_4": json: unknown field "some field value that does not exist"`+"\n")
 
 	test(PlayRequest{Events: []json.RawMessage{[]byte(`{ "field":{} }`)}, Actions: []json.RawMessage{[]byte(`{"type": "decode", "decoder": "nginx_error", "field": "field", "params": {"nginx_with_custom_fields":"decoder must call logger.Fatal()"}}`)}},
-		`
-do actions: failed to start processor: failed to start action "decode": can't create nginx_error decoder: can't extract params: "nginx_with_custom_fields" must be bool"`+"\n")
+		`do actions: failed to start processor: failed to start action "decode": can't create nginx_error decoder: can't extract params: "nginx_with_custom_fields" must be bool`+"\n")
 }
