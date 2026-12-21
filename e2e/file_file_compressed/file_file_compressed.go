@@ -1,6 +1,7 @@
 package file_file_compressed
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,8 @@ import (
 	"github.com/ozontech/file.d/test"
 	"github.com/stretchr/testify/require"
 )
+
+const hostCount = 3
 
 type Config struct {
 	Count int
@@ -51,16 +54,16 @@ func (c *Config) Send(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = file.Close() }()
 
-	const line = `{"timestamp":"2025-03-14 12:34:56","host":"web-2","key":"value"}` + "\n"
+	const line = `{"timestamp":"2025-03-14 12:34:56","host":"web-%d","key":"value"}` + "\n"
 	const chunks = 4
 	written, perChunk := 0, c.Count/chunks
 
 	for chunk := range chunks {
 		for range perChunk {
-			_, err = file.WriteString(line)
+			_, err = fmt.Fprintf(file, line, written%hostCount+1)
 			require.NoError(t, err)
+			written++
 		}
-		written += perChunk
 
 		test.WaitProcessEvents(t, written, 100*time.Millisecond, 20*time.Second, c.resultPattern)
 		require.Equal(t, written, test.CountLines(t, c.resultPattern))
@@ -73,20 +76,29 @@ func (c *Config) Validate(t *testing.T) {
 	test.WaitProcessEvents(t, c.Count, 100*time.Millisecond, 20*time.Second, c.resultPattern)
 	require.Equal(t, c.Count, test.CountLines(t, c.resultPattern))
 
-	const subdir = "2025/03/14/web-2"
-	active := test.GetMatches(t, filepath.Join(c.gzipDir, subdir, "*_file-d.log.gz"))
-	require.Len(t, active, 1)
-	want, err := os.ReadFile(active[0])
-	require.NoError(t, err)
+	const timeDir = "2025/03/14"
+	wantByDir := make(map[string][]byte, hostCount)
+	for i := 1; i <= hostCount; i++ {
+		subdir := filepath.Join(timeDir, fmt.Sprintf("web-%d", i))
+		active := test.GetMatches(t, filepath.Join(c.gzipDir, subdir, "*_file-d.log.gz"))
+		require.Len(t, active, 1)
+
+		data, err := os.ReadFile(active[0])
+		require.NoError(t, err)
+		wantByDir[subdir] = data
+	}
 
 	require.Eventually(t, func() bool {
-		return len(test.GetMatches(t, filepath.Join(c.gzipDir, subdir, "*.log.gz"))) == 0
+		return len(test.GetMatches(t, filepath.Join(c.gzipDir, timeDir, "*", "*.log.gz"))) == 0
 	}, 20*time.Second, 100*time.Millisecond)
 
-	archived := test.GetMatches(t, filepath.Join(c.archiveDir, subdir, "file-d_*.log.gz"))
-	require.Len(t, archived, 1)
-	got, err := os.ReadFile(archived[0])
-	require.NoError(t, err)
-	require.Equal(t, want, got)
+	for subdir, want := range wantByDir {
+		archived := test.GetMatches(t, filepath.Join(c.archiveDir, subdir, "file-d_*.log.gz"))
+		require.Len(t, archived, 1)
+
+		got, err := os.ReadFile(archived[0])
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 	require.Equal(t, c.Count, test.CountLines(t, c.resultPattern))
 }
