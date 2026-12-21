@@ -180,6 +180,9 @@ func createTempLZ4File() string {
 	if err != nil {
 		panic(err.Error())
 	}
+	if err := file.Close(); err != nil {
+		panic(err.Error())
+	}
 
 	return file.Name()
 }

@@ -108,10 +108,12 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 
 		var reader io.Reader
 		if job.mimeType == "application/x-lz4" {
-			if isNotFileBeingWritten(file.Name()) {
-				// lz4 does not support appending, so we check that no one is writing to the file
-				logger.Error("cannot process incomplete file. write in progress", zap.String("filename", file.Name()))
-				break
+			if isFileBeingWritten(file.Name()) {
+				// lz4 does not support appending, so the file must be read only after a writer closes it
+				logger.Errorf("cannot process incomplete file %q: write in progress", file.Name())
+				time.Sleep(time.Second)
+				jobProvider.continueJob(job)
+				continue
 			}
 			lz4Reader := lz4.NewReader(file)
 			if len(offsets) > 0 {
@@ -247,23 +249,39 @@ func getMimeType(filename string) string {
 	return "application/octet-stream"
 }
 
-func isNotFileBeingWritten(filePath string) bool {
-	// Run the lsof command to check open file descriptors
+func isFileBeingWritten(filePath string) bool {
+	// lsof lists the processes that have the file open together with the access
+	// mode of each descriptor. We can't search the whole line for the "w" letter
+	// because it may appear in the file path or in the process name.
 	cmd := exec.Command("lsof", filePath)
 	output, err := cmd.Output()
 	if err != nil {
-		return false // Error running lsof
+		// lsof failed (e.g. it isn't installed) or no process has the file open.
+		// Assume the file isn't being written and can be processed.
+		return false
 	}
 
-	// Check the output for write access
 	for line := range strings.SplitSeq(string(output), "\n") {
-		// Check if the line contains 'w' indicating write access
-		if strings.Contains(line, "w") {
-			return true // File is being written to
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+
+		// The FD column is the fourth one and contains the descriptor number
+		// followed by an access mode: "r" (read), "w" (write) or "u" (read+write).
+		fd := fields[3]
+		if fd == "FD" {
+			// skip the header line
+			continue
+		}
+
+		mode := fd[len(fd)-1]
+		if mode == 'w' || mode == 'u' {
+			return true
 		}
 	}
 
-	return false // File is not being written to
+	return false
 }
 
 func (w *worker) processEOF(file *os.File, job *Job, jobProvider *jobProvider, totalOffset int64) error {
