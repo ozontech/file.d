@@ -83,7 +83,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 
 	p.config = config.(*Config)
 	if p.config == nil {
-		p.logger.Panic("config is nil for the keep fields plugin")
+		return fmt.Errorf("config is nil for the keep fields plugin")
 	}
 
 	var err error

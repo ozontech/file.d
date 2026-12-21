@@ -70,6 +70,8 @@ type processor struct {
 	actionWatcher    *actionWatcher
 	recoverFromPanic func()
 
+	criticalErrorHandler CriticalErrorHandler
+
 	metricsValues []string
 
 	incMaxEventSizeExceeded      func(lvs ...string)
@@ -106,6 +108,11 @@ func newProcessor(
 }
 
 func (p *processor) start(params PluginDefaultParams, log *zap.SugaredLogger) error {
+	p.criticalErrorHandler = params.CriticalErrorHandler
+	if p.criticalErrorHandler == nil {
+		p.criticalErrorHandler = NoopCriticalErrorHandler
+	}
+
 	for i, action := range p.actions {
 		actionInfo := p.actionInfos[i]
 		if err := action.Start(actionInfo.PluginStaticInfo.Config, &ActionPluginParams{
@@ -132,11 +139,19 @@ func (p *processor) process() {
 		p.activeCounter.Add(1)
 		p.dischargeStream(st)
 		p.activeCounter.Add(-1)
+
+		if p.streamer.shouldStop.Load() {
+			return
+		}
 	}
 }
 
 func (p *processor) dischargeStream(st *stream) {
 	for {
+		if p.streamer.shouldStop.Load() {
+			return
+		}
+
 		event := st.instantGet()
 		// if event is nil then stream is over, so let's attach to a new stream.
 		if event == nil {
@@ -207,7 +222,7 @@ func (p *processor) doActions(event *Event) (isPassed bool, lastAction int) {
 
 		p.actionWatcher.setEventBefore(index, event)
 
-		result := action.Do(event)
+		result := p.doAction(action, index, event)
 		switch result {
 		case ActionPass:
 			p.countEvent(event, index, eventStatusPassed)
@@ -244,6 +259,17 @@ func (p *processor) doActions(event *Event) (isPassed bool, lastAction int) {
 
 	// return the last action index as the event has passed all the actions
 	return true, l - 1
+}
+
+func (p *processor) doAction(action ActionPlugin, index int, event *Event) (result ActionResult) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err := fmt.Errorf("panic in action #%d: %w", index, criticalErrorFromPanic(rec))
+			p.criticalErrorHandler.OnCriticalError(err)
+			result = ActionDiscard
+		}
+	}()
+	return action.Do(event)
 }
 
 func (p *processor) tryMarkBusy(index int) {

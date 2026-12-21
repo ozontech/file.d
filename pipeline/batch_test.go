@@ -14,7 +14,8 @@ import (
 )
 
 type batcherTail struct {
-	commit func(event *Event)
+	commit     func(event *Event)
+	shouldStop atomic.Bool
 }
 
 func (b *batcherTail) Commit(event *Event) {
@@ -23,6 +24,10 @@ func (b *batcherTail) Commit(event *Event) {
 
 func (b *batcherTail) Error(err string) {
 	logger.Panic(err)
+}
+
+func (b *batcherTail) ShouldStop() bool {
+	return b.shouldStop.Load()
 }
 
 func (b *batcherTail) RecoverFromPanic() {}
@@ -95,6 +100,44 @@ func TestBatcher(t *testing.T) {
 
 	assert.Equal(t, int32(eventCount), commitsCount.Load(), "wrong commits count")
 	assert.Equal(t, int32(eventCount/batchSize), batchCount.Load(), "wrong batches count")
+}
+
+func TestBatcherSkipsCommitWhenControllerStops(t *testing.T) {
+	const eventCount = 10
+
+	var commitsCount atomic.Int32
+	var outCount atomic.Int32
+
+	tail := &batcherTail{commit: func(event *Event) {
+		commitsCount.Add(1)
+	}}
+	// Simulate a pipeline that has already been marked as stopping
+	// (e.g. after a critical error was reported).
+	tail.shouldStop.Store(true)
+
+	batcher := NewBatcher(BatcherOptions{
+		PipelineName:   "test",
+		OutputType:     "devnull",
+		OutFn: func(_ *WorkerData, _ *Batch) {
+			outCount.Add(1)
+		},
+		Controller:     tail,
+		Workers:        1,
+		BatchSizeCount: 1,
+		FlushTimeout:   time.Minute,
+		MetricCtl:      metric.NewCtl("", prometheus.NewRegistry(), time.Minute, 0),
+	})
+
+	batcher.Start(context.Background())
+
+	for i := range eventCount {
+		batcher.Add(&Event{SeqID: uint64(i)})
+	}
+
+	batcher.Stop()
+
+	assert.Equal(t, int32(0), commitsCount.Load(), "no events should be committed when the controller is stopping")
+	assert.Equal(t, int32(eventCount), outCount.Load(), "batches should still be passed to OutFn")
 }
 
 func TestBatcherMaxSize(t *testing.T) {

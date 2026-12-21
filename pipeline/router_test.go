@@ -29,6 +29,7 @@ func (f *fakeOutputPluginController) Error(err string) {
 	defer f.mu.Unlock()
 	f.errors = append(f.errors, err)
 }
+func (f *fakeOutputPluginController) ShouldStop() bool { return false }
 
 func (f *fakeOutputPluginController) getCommits() []*pipeline.Event {
 	f.mu.Lock()

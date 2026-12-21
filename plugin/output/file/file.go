@@ -28,15 +28,17 @@ type Plugable interface {
 }
 
 type Plugin struct {
-	controller     pipeline.OutputPluginController
-	logger         *zap.SugaredLogger
-	config         *Config
-	avgEventSize   int
-	batcher        *pipeline.Batcher
-	file           *os.File
-	cancel         context.CancelFunc
-	idx            int
-	nextSealUpTime time.Time
+	controller pipeline.OutputPluginController
+	logger     *zap.SugaredLogger
+	config     *Config
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
+	avgEventSize         int
+	batcher              *pipeline.Batcher
+	file                 *os.File
+	cancel               context.CancelFunc
+	idx                  int
+	nextSealUpTime       time.Time
 
 	targetDir     string
 	fileExtension string
@@ -128,6 +130,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.controller = params.Controller
 	p.logger = params.Logger
 	p.config = config.(*Config)
+	p.criticalErrorHandler = params.CriticalErrorHandler
 
 	dir, file := filepath.Split(p.config.TargetFile)
 	p.targetDir = dir
@@ -213,7 +216,12 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) {
 	})
 	data.outBuf = outBuf
 
-	p.write(outBuf)
+	// On a write error the pipeline is stopped via the critical error handler.
+	// We must not do any further work here and must not let the batcher commit
+	// the batch; the events are re-read on restart (at-least-once).
+	if err := p.write(outBuf); err != nil {
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not write into the file: %s, error: %s", p.file.Name(), err.Error()))
+	}
 }
 
 func (p *Plugin) fileSealUpTicker(ctx context.Context) {
@@ -240,12 +248,11 @@ func (p *Plugin) setNextSealUpTime() error {
 	return nil
 }
 
-func (p *Plugin) write(data []byte) {
+func (p *Plugin) write(data []byte) error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if _, err := p.file.Write(data); err != nil {
-		p.logger.Fatalf("could not write into the file: %s, error: %s", p.file.Name(), err.Error())
-	}
+	_, err := p.file.Write(data)
+	return err
 }
 
 func (p *Plugin) createNew() error {
@@ -273,7 +280,8 @@ func (p *Plugin) createNew() error {
 func (p *Plugin) sealUp() {
 	info, err := p.file.Stat()
 	if err != nil {
-		p.logger.Panicf("could not get info about file: %s, error: %s", p.file.Name(), err.Error())
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not get info about file: %s, error: %s", p.file.Name(), err.Error()))
+		return
 	}
 	if info.Size() == 0 {
 		return
@@ -286,13 +294,14 @@ func (p *Plugin) sealUp() {
 	p.mu.Lock()
 	if err := p.createNew(); err != nil {
 		p.mu.Unlock()
-		p.logger.Fatalf("could not create new file: %s", err.Error())
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not create new file: %s", err.Error()))
 		return
 	}
 	p.nextSealUpTime = time.Now().Add(p.config.RetentionInterval_)
 	p.mu.Unlock()
 	if err := oldFile.Close(); err != nil {
-		p.logger.Panicf("could not close file: %s, error: %s", oldFile.Name(), err.Error())
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not close file: %s, error: %s", oldFile.Name(), err.Error()))
+		return
 	}
 	logger.Infof("sealing file, newFileName=%s", newFileName)
 	if p.SealUpCallback != nil {
@@ -303,7 +312,8 @@ func (p *Plugin) sealUp() {
 func (p *Plugin) rename(newFileName string) {
 	f := fmt.Sprintf("%s%s", p.targetDir, p.tsFileName)
 	if err := os.Rename(f, newFileName); err != nil {
-		p.logger.Panicf("could not rename file, error: %s", err.Error())
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not rename file, error: %s", err.Error()))
+		return
 	}
 	p.idx++
 }

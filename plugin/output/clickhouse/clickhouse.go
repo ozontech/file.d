@@ -55,6 +55,8 @@ type instance struct {
 type Plugin struct {
 	logger *zap.Logger
 
+	criticalErrorHandler pipeline.CriticalErrorHandler
+
 	config     *Config
 	batcher    *pipeline.RetriableBatcher
 	ctx        context.Context
@@ -388,6 +390,7 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.logger = params.Logger.Desugar()
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.config = config.(*Config)
 
 	if len(p.config.Addresses) == 0 {
@@ -720,7 +723,10 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) err
 		}
 
 		if p.config.FatalOnFailedInsert {
-			p.logger.Fatal("cannot start: no available clickhouse addresses in config")
+			// The pipeline is stopping: do not retry. The batcher will skip
+			// committing this batch, so the events are re-read on restart.
+			p.criticalErrorHandler.OnCriticalError(fmt.Errorf("cannot start: no available clickhouse addresses in config"))
+			return nil
 		}
 
 		err = errNoAvailableClickhouseAddresses

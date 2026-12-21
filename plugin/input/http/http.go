@@ -93,8 +93,9 @@ type Plugin struct {
 	nameByBearerToken map[string]string
 	logger            *zap.Logger
 
-	params     *pipeline.InputPluginParams
-	controller pipeline.InputPluginController
+	params               *pipeline.InputPluginParams
+	controller           pipeline.InputPluginController
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	sourceIDs []pipeline.SourceID
 	sourceSeq pipeline.SourceID
@@ -278,6 +279,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	p.config = config.(*Config)
 	p.params = params
 	p.logger = params.Logger.Desugar()
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.registerMetrics(params.MetricCtl)
 	p.metaTemplater = metadata.NewMetaTemplater(
 		p.config.Meta,
@@ -343,7 +345,7 @@ func (p *Plugin) listenHTTP() {
 	}
 
 	if err != nil && err != http.ErrServerClosed {
-		p.logger.Fatal("input plugin http listening error", zap.String("addr", p.config.Address), zap.Error(err))
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("input plugin http listening error addr=%s: %w", p.config.Address, err))
 	}
 
 	close(p.stopChan)
@@ -591,7 +593,8 @@ func (p *Plugin) Stop() {
 
 	err := p.server.Shutdown(context.Background())
 	if err != nil {
-		p.logger.Fatal("failed to shutdown http input plugin server", zap.Error(err))
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("failed to shutdown http input plugin server: %w", err))
+		return
 	}
 
 	if p.config.Address != "off" {

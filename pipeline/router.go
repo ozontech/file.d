@@ -1,15 +1,19 @@
 package pipeline
 
+import "fmt"
+
 type Router struct {
 	output     OutputPlugin
 	outputInfo *OutputPluginInfo
 
 	deadQueue     OutputPlugin
 	deadQueueInfo *OutputPluginInfo
+
+	criticalErrorHandler CriticalErrorHandler
 }
 
 func NewRouter() *Router {
-	return &Router{}
+	return &Router{criticalErrorHandler: NoopCriticalErrorHandler}
 }
 
 func (r *Router) SetOutput(info *OutputPluginInfo) {
@@ -28,12 +32,22 @@ func (r *Router) Ack(event *Event) {
 
 func (r *Router) Fail(event *Event) {
 	if r.IsDeadQueueAvailable() {
-		r.deadQueue.Out(event)
+		r.callOutput(r.deadQueue, event)
 	}
 }
 
 func (r *Router) Out(event *Event) {
-	r.output.Out(event)
+	r.callOutput(r.output, event)
+}
+
+func (r *Router) callOutput(output OutputPlugin, event *Event) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err := fmt.Errorf("panic in output plugin: %w", criticalErrorFromPanic(rec))
+			r.criticalErrorHandler.OnCriticalError(err)
+		}
+	}()
+	output.Out(event)
 }
 
 func (r *Router) Stop() {
@@ -48,6 +62,10 @@ func (r *Router) IsDeadQueueAvailable() bool {
 }
 
 func (r *Router) Start(params *OutputPluginParams) error {
+	if params.CriticalErrorHandler != nil {
+		r.criticalErrorHandler = params.CriticalErrorHandler
+	}
+
 	params.Router = r
 	if err := r.output.Start(r.outputInfo.Config, params); err != nil {
 		return err

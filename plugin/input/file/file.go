@@ -42,6 +42,8 @@ type Plugin struct {
 	logger *zap.SugaredLogger
 	params *pipeline.InputPluginParams
 
+	criticalErrorHandler pipeline.CriticalErrorHandler
+
 	workers     []*worker
 	jobProvider *jobProvider
 
@@ -216,6 +218,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	p.logger = params.Logger
 	p.params = params
 	p.config = config.(*Config)
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.registerMetrics(params.MetricCtl)
 
 	p.config.OffsetsFileTmp = p.config.OffsetsFile + ".atomic"
@@ -251,6 +254,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 		),
 		p.logger,
 	)
+	p.jobProvider.criticalErrorHandler = p.criticalErrorHandler
 
 	ResetterRegistryInstance.AddResetter(params.PipelineName, p)
 	InfoRegistryInstance.AddPlugin(params.PipelineName, p)
@@ -275,8 +279,9 @@ func (p *Plugin) startWorkers() {
 	p.workers = make([]*worker, p.config.WorkersCount_)
 	for i := range p.workers {
 		p.workers[i] = &worker{
-			maxEventSize:       p.params.PipelineSettings.MaxEventSize,
-			cutOffEventByLimit: p.params.PipelineSettings.CutOffEventByLimit,
+			maxEventSize:         p.params.PipelineSettings.MaxEventSize,
+			cutOffEventByLimit:   p.params.PipelineSettings.CutOffEventByLimit,
+			criticalErrorHandler: p.criticalErrorHandler,
 		}
 		if len(p.config.Meta) > 0 {
 			p.workers[i].metaTemplater = metadata.NewMetaTemplater(

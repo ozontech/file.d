@@ -122,10 +122,11 @@ type ObjectStoreClient interface {
 }
 
 type compressor interface {
-	compress(archiveName, fileName string)
+	compress(archiveName, fileName string) error
 	getObjectOptions() minio.PutObjectOptions
 	getExtension() string
 	getName(fileName string) string
+	setCriticalErrorHandler(pipeline.CriticalErrorHandler)
 }
 
 type Plugin struct {
@@ -134,6 +135,8 @@ type Plugin struct {
 	config        *Config
 	params        *pipeline.OutputPluginParams
 	fileExtension string
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	// defaultClient separated from others to avoid locks with dynamic buckets.
 	defaultClient ObjectStoreClient
@@ -299,6 +302,7 @@ func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.Outp
 	p.logger = params.Logger
 	p.config = config.(*Config)
 	p.params = params
+	p.criticalErrorHandler = params.CriticalErrorHandler
 
 	// outPlugCount is defaultBucket + multi_buckets count, use to set maps size.
 	outPlugCount := len(p.config.MultiBuckets) + 1
@@ -310,6 +314,7 @@ func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.Outp
 		return fmt.Errorf("compression type: %s is not supported", p.config.CompressionType)
 	}
 	p.compressor = newCompressor(p.logger)
+	p.compressor.setCriticalErrorHandler(p.criticalErrorHandler)
 
 	// dir for all bucket files.
 	targetDirs, err := p.getStaticDirs(outPlugCount)
@@ -558,7 +563,8 @@ func (p *Plugin) uploadWork(workerBackoff backoff.BackOff) {
 				// delete archive after uploading
 				err = os.Remove(compressed.fileName)
 				if err != nil && !os.IsNotExist(err) {
-					p.logger.Panicf("could not delete file: %s, err: %s", compressed, err.Error())
+					p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not delete file: %s, err: %s", compressed, err.Error()))
+					return nil
 				}
 				return nil
 			}
@@ -587,10 +593,16 @@ func (p *Plugin) compressWork() {
 		p.logger.Infof("compress fileName=%s, bucketName=%s", dto.fileName, dto.bucketName)
 
 		compressedName := p.compressor.getName(dto.fileName)
-		p.compressor.compress(compressedName, dto.fileName)
+		if err := p.compressor.compress(compressedName, dto.fileName); err != nil {
+			// Compression failed and a critical error was already reported.
+			// Keep the source file on disk so the events are not lost: on
+			// restart the file is compressed and uploaded again (at-least-once).
+			continue
+		}
 		// delete old file
 		if err := os.Remove(dto.fileName); err != nil && !os.IsNotExist(err) {
-			p.logger.Panicf("could not delete file: %s, error: %s", dto, err.Error())
+			p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not delete file: %s, error: %s", dto, err.Error()))
+			continue
 		}
 		dto.fileName = compressedName
 		p.uploadCh <- fileDTO{fileName: dto.fileName, bucketName: dto.bucketName}

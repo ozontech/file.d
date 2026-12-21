@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 )
 
@@ -16,10 +15,20 @@ type Plugins struct {
 	// they separated from plugins to avoid races and reduce locking complexity.
 	dynamicPlugins map[string]Plugable
 	mu             sync.RWMutex
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 }
 
 func NewFilePlugins(plugins map[string]Plugable) *Plugins {
-	return &Plugins{plugins: plugins, dynamicPlugins: make(map[string]Plugable)}
+	return &Plugins{
+		plugins:              plugins,
+		dynamicPlugins:       make(map[string]Plugable),
+		criticalErrorHandler: pipeline.NoopCriticalErrorHandler,
+	}
+}
+
+func (p *Plugins) SetCriticalErrorHandler(handler pipeline.CriticalErrorHandler) {
+	p.criticalErrorHandler = handler
 }
 
 func (p *Plugins) Out(event *pipeline.Event, selector pipeline.PluginSelector) {
@@ -27,7 +36,7 @@ func (p *Plugins) Out(event *pipeline.Event, selector pipeline.PluginSelector) {
 	case pipeline.ByNameSelector:
 		p.out(event, selector)
 	default:
-		logger.Fatalf("PluginSelector type didn't set for event=%v, selector=%v", event, selector)
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("PluginSelector type didn't set for event=%v, selector=%v", event, selector))
 	}
 }
 

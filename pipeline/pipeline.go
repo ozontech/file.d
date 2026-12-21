@@ -68,6 +68,7 @@ type ActionPluginController interface {
 type OutputPluginController interface {
 	Commit(event *Event) // notify input plugin that event is successfully processed and save offsets
 	Error(err string)
+	ShouldStop() bool // tells the batcher to skip committing when the pipeline is stopping
 }
 
 type (
@@ -100,6 +101,8 @@ type Pipeline struct {
 	disableStreams bool
 	singleProc     bool
 	shouldStop     atomic.Bool
+
+	criticalErrorHandler CriticalErrorHandler
 
 	input      InputPlugin
 	inputInfo  *InputPluginInfo
@@ -232,6 +235,8 @@ func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap
 		initDecoderOnce: &sync.Once{},
 	}
 
+	pipeline.actionParams.CriticalErrorHandler = pipeline
+
 	pipeline.registerMetrics()
 	pipeline.setDefaultMetrics()
 
@@ -247,6 +252,24 @@ func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap
 	}
 
 	return pipeline, nil
+}
+
+func (p *Pipeline) SetCriticalErrorHandler(h CriticalErrorHandler) {
+	p.criticalErrorHandler = h
+}
+
+// OnCriticalError implements CriticalErrorHandler.
+// It stalls the pipeline and forwards the error to the upper-level handler
+// (FileD), which triggers a graceful shutdown of the whole process.
+func (p *Pipeline) OnCriticalError(err error) {
+	p.logger.Error("critical error occurred, stalling pipeline", zap.Error(err))
+
+	p.shouldStop.Store(true)
+	p.streamer.stop()
+
+	if p.criticalErrorHandler != nil {
+		p.criticalErrorHandler.OnCriticalError(err)
+	}
 }
 
 func (p *Pipeline) IncReadOps() {
@@ -418,6 +441,10 @@ func (p *Pipeline) GetOutput() OutputPlugin {
 
 // In decodes message and passes it to event stream.
 func (p *Pipeline) In(sourceID SourceID, sourceName string, offsets Offsets, bytes []byte, isNewSource bool, meta metadata.MetaData) (seqID uint64) {
+	if p.shouldStop.Load() {
+		return EventSeqIDError
+	}
+
 	var (
 		ok              bool
 		cutoff          bool
@@ -666,6 +693,13 @@ func (p *Pipeline) Error(err string) {
 	} else {
 		logger.Error(err)
 	}
+}
+
+// ShouldStop reports whether the pipeline is stopping. The batcher uses it to
+// avoid committing batches after a critical error has already triggered a stop,
+// so that undelivered events are re-read on restart (at-least-once).
+func (p *Pipeline) ShouldStop() bool {
+	return p.shouldStop.Load()
 }
 
 func (p *Pipeline) finalize(event *Event, notifyInput bool, backEvent bool) {

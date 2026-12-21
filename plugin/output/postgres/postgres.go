@@ -99,6 +99,8 @@ type Plugin struct {
 	controller pipeline.OutputPluginController
 	logger     *zap.SugaredLogger
 	config     *Config
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 	batcher    *pipeline.RetriableBatcher
 	ctx        context.Context
 	cancelFunc context.CancelFunc
@@ -240,6 +242,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.controller = params.Controller
 	p.logger = params.Logger
 	p.config = config.(*Config)
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.ctx = context.Background()
 	p.registerMetrics(params.MetricCtl)
 
@@ -349,6 +352,7 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 	// Deduplicate events, pg can't do upsert with duplication.
 	uniqueEventsMap := make(map[string]struct{}, p.config.BatchSize_)
 	var anyValidValue bool
+	var criticalErr error
 
 	batch.ForEach(func(event *pipeline.Event) {
 		fieldValues, uniqueID, err := p.processEvent(event, pgFields, uniqFields)
@@ -358,11 +362,15 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 				errors.Is(err, ErrTimestampFromDistantPastOrFuture):
 				p.discardedEventMetric.Inc()
 				if p.config.StrictFields || p.config.Strict {
-					p.logger.Fatal(err)
+					criticalErr = err
+					p.criticalErrorHandler.OnCriticalError(err)
+					return
 				}
 				p.logger.Error(err)
 			default: // protection from foolproof.
-				p.logger.Fatalf("undefined error: %w", err)
+				criticalErr = err
+				p.criticalErrorHandler.OnCriticalError(fmt.Errorf("undefined error: %w", err))
+				return
 			}
 
 			return
@@ -380,6 +388,14 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 			anyValidValue = true
 		}
 	})
+
+	// A critical error was reported while processing the batch: don't build or
+	// execute SQL. The batcher will skip committing this batch, so the events
+	// are re-read on restart (at-least-once).
+	if criticalErr != nil {
+		return nil
+	}
+
 	builder = builder.Suffix(p.queryBuilder.GetPostfix()).PlaceholderFormat(sq.Dollar)
 
 	// no valid events passed.
@@ -389,7 +405,8 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 
 	query, args, err := builder.ToSql()
 	if err != nil {
-		p.logger.Fatalf("Invalid SQL. query: %s, args: %v, err: %v", query, args, err)
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("Invalid SQL. query: %s, args: %v, err: %v", query, args, err))
+		return nil
 	}
 
 	var argsSliceInterface = make([]any, len(args)+1)

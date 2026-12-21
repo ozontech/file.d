@@ -1,6 +1,7 @@
 package join
 
 import (
+	"fmt"
 	"regexp"
 
 	"github.com/ozontech/file.d/cfg"
@@ -73,6 +74,8 @@ type Plugin struct {
 	negate       bool
 
 	logger *zap.SugaredLogger
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 }
 
 // ! config-params
@@ -130,6 +133,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	p.maxEventSize = p.config.MaxEventSize
 	p.negate = p.config.Negate
 	p.logger = params.Logger
+	p.criticalErrorHandler = params.CriticalErrorHandler
 
 	return nil
 }
@@ -143,7 +147,7 @@ func (p *Plugin) flush() {
 	p.isJoining = false
 
 	if event == nil {
-		p.logger.Panicf("first event is nil, why?")
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("first event is nil"))
 		return
 	}
 
@@ -154,7 +158,8 @@ func (p *Plugin) flush() {
 func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	if event.IsTimeoutKind() {
 		if !p.isJoining {
-			p.logger.Panicf("timeout without joining, why?")
+			p.criticalErrorHandler.OnCriticalError(fmt.Errorf("timeout without joining"))
+			return pipeline.ActionDiscard
 		}
 		p.flush()
 		return pipeline.ActionDiscard

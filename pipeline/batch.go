@@ -248,9 +248,18 @@ func (b *Batcher) commitBatch(batch *Batch) BatchStatus {
 	b.commitSeq++
 	b.commitWaitingSeconds.Observe(time.Since(now).Seconds())
 
-	for i := range batch.events {
-		b.opts.Controller.Commit(batch.events[i])
-		batch.events[i] = nil
+	// If the pipeline is stopping (e.g. after a critical error), don't commit
+	// the batch: input offsets must not be advanced for events that may not have
+	// been delivered. They will be re-read on restart (at-least-once).
+	if !b.opts.Controller.ShouldStop() {
+		for i := range batch.events {
+			b.opts.Controller.Commit(batch.events[i])
+			batch.events[i] = nil
+		}
+	} else {
+		for i := range batch.events {
+			batch.events[i] = nil
+		}
 	}
 
 	status := batch.status

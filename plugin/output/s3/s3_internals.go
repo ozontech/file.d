@@ -130,6 +130,7 @@ func (p *Plugin) startPlugins(params *pipeline.OutputPluginParams, outPlugCount 
 
 	p.logger.Info("outPlugins ready")
 	p.outPlugins = file.NewFilePlugins(outPlugins)
+	p.outPlugins.SetCriticalErrorHandler(p.criticalErrorHandler)
 	p.createPlugsFromDynamicBucketArtifacts(targetDirs)
 
 	starterMap := make(pipeline.PluginsStarterMap, outPlugCount)

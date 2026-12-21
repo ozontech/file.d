@@ -176,20 +176,28 @@ func run() error {
 			continue
 		}
 
-		sig := <-signalCh
-		logger.Infof("%s received", sig)
+		select {
+		case sig := <-signalCh:
+			logger.Infof("%s received", sig)
 
-		switch sig {
-		case syscall.SIGHUP:
-			if err := stop(fileD, gracefulShutdownDuration); err != nil {
-				return err
+			switch sig {
+			case syscall.SIGHUP:
+				if err := stop(fileD, gracefulShutdownDuration); err != nil {
+					return err
+				}
+				fileD = nil
+				logger.Info("reloading")
+			case syscall.SIGINT, syscall.SIGTERM:
+				return stop(fileD, gracefulShutdownDuration)
+			default:
+				logger.Infof("%s ignored", sig)
 			}
-			fileD = nil
-			logger.Info("reloading")
-		case syscall.SIGINT, syscall.SIGTERM:
-			return stop(fileD, gracefulShutdownDuration)
-		default:
-			logger.Infof("%s ignored", sig)
+		case err := <-fileD.CriticalErrors():
+			logger.Errorf("critical error received, graceful shutdown: %s", err)
+			if stopErr := stop(fileD, gracefulShutdownDuration); stopErr != nil {
+				return fmt.Errorf("critical error: %v; shutdown error: %w", err, stopErr)
+			}
+			return fmt.Errorf("critical error: %w", err)
 		}
 	}
 }

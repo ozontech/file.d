@@ -433,11 +433,16 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 				limiterValueField:        p.config.RedisBackendCfg.LimiterValueField,
 				limiterDistributionField: p.config.RedisBackendCfg.LimiterDistributionField,
 				limitsFile:               p.config.RedisBackendCfg.LimitsFile,
+				criticalErrorHandler:     params.CriticalErrorHandler,
 			},
 			mapSizeMetric:     p.limitersMapSizeMetric,
 			limitDistrMetrics: p.limitDistrMetrics,
 		}
-		limiters[p.pipeline] = newLimitersMap(lmCfg, redisOpts)
+		lm, err := newLimitersMap(lmCfg, redisOpts)
+		if err != nil {
+			return err
+		}
+		limiters[p.pipeline] = lm
 		if p.config.LimiterBackend == redisBackend {
 			if lmCfg.limiterCfg.limitsFile != "" {
 				err := limiters[p.pipeline].loadLimits()

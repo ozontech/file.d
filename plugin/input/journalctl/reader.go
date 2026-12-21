@@ -4,12 +4,14 @@ package journalctl
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"os/exec"
 	"strings"
 	"syscall"
 
 	"github.com/ozontech/file.d/metric"
+	"github.com/ozontech/file.d/pipeline"
 	"go.uber.org/zap"
 )
 
@@ -18,6 +20,8 @@ type journalReaderConfig struct {
 	cursor   string
 	logger   *zap.Logger
 	maxLines int
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 }
 
 type journalReader struct {
@@ -38,7 +42,8 @@ func (r *journalReader) readLines(rd io.Reader, config *journalReaderConfig) {
 	if config.cursor != "" {
 		_, _, err := reader.ReadLine()
 		if err != nil {
-			r.config.logger.Fatal(err.Error())
+			r.config.criticalErrorHandler.OnCriticalError(fmt.Errorf("can't read first journalctl line: %w", err))
+			return
 		}
 	}
 
@@ -97,7 +102,7 @@ func (r *journalReader) start() error {
 	go r.readLines(out, r.config)
 	go func() {
 		if err := r.cmd.Wait(); err != nil {
-			r.config.logger.Fatal("journalctl command exited with error", zap.Error(err))
+			r.config.criticalErrorHandler.OnCriticalError(fmt.Errorf("journalctl command exited with error: %w", err))
 		}
 	}()
 

@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 
@@ -17,6 +18,8 @@ type MultilineAction struct {
 
 	logger     *zap.SugaredLogger
 	controller pipeline.ActionPluginController
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	maxEventSize            int
 	sourceNameMetaField     string
@@ -37,6 +40,7 @@ const (
 func (p *MultilineAction) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.logger = params.Logger
 	p.controller = params.Controller
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.maxEventSize = params.PipelineSettings.MaxEventSize
 	p.sourceNameMetaField = params.PipelineSettings.SourceNameMetaField
 	p.cutOffEventByLimit = params.PipelineSettings.CutOffEventByLimit
@@ -85,16 +89,20 @@ func (p *MultilineAction) Do(event *pipeline.Event) pipeline.ActionResult {
 	}
 
 	if ns == "" {
-		p.logger.Fatalf("k8s namespace is empty: source=%s", event.SourceName)
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("k8s namespace is empty: source=%s", event.SourceName))
+		return pipeline.ActionDiscard
 	}
 	if pod == "" {
-		p.logger.Fatalf("k8s pod is empty: source=%s", event.SourceName)
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("k8s pod is empty: source=%s", event.SourceName))
+		return pipeline.ActionDiscard
 	}
 	if containerID == "" {
-		p.logger.Fatalf("k8s container id is empty: source=%s", event.SourceName)
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("k8s container id is empty: source=%s", event.SourceName))
+		return pipeline.ActionDiscard
 	}
 	if containerName == "" {
-		p.logger.Fatalf("k8s container name is empty: source=%s", event.SourceName)
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("k8s container name is empty: source=%s", event.SourceName))
+		return pipeline.ActionDiscard
 	}
 
 	buf := escapedStringBufPool.Get().(*bytesBuf)
@@ -106,8 +114,8 @@ func (p *MultilineAction) Do(event *pipeline.Event) pipeline.ActionResult {
 	buf.B = event.Root.Dig("log").AppendEscapedString(buf.B)
 	logFragment := pipeline.ByteToStringUnsafe(buf.B)
 	if logFragment == "" {
-		p.logger.Fatalf("wrong event format, it doesn't contain log field: %s", event.Root.EncodeToString())
-		panic("_")
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("wrong event format, it doesn't contain log field: %s", event.Root.EncodeToString()))
+		return pipeline.ActionDiscard
 	}
 
 	// docker splits long logs by 16kb chunks, so let's join them

@@ -24,7 +24,9 @@ func (ir *InfoRegistry) Info(w http.ResponseWriter, r *http.Request) {
 	pipeline := strings.Split(r.URL.Path, "/")[2]
 	plugin, ok := ir.plugins[pipeline]
 	if !ok {
-		logger.Panicf("pipeline '%s' is not registered", pipeline)
+		logger.Errorf("pipeline '%s' is not registered", pipeline)
+		http.Error(w, "pipeline is not registered", http.StatusNotFound)
+		return
 	}
 
 	_, _ = w.Write([]byte("<html><body><pre><p>"))

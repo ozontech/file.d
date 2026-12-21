@@ -2,6 +2,7 @@ package file
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"math"
 	"mime"
@@ -25,6 +26,8 @@ type worker struct {
 	maxEventSize       int
 	cutOffEventByLimit bool
 
+	criticalErrorHandler pipeline.CriticalErrorHandler
+
 	metaTemplater *metadata.MetaTemplater
 	needK8sMeta   bool
 }
@@ -47,6 +50,10 @@ func (w *worker) start(inputController inputer, jobProvider *jobProvider, readBu
 }
 
 func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSize int, logger *zap.SugaredLogger) {
+	if w.criticalErrorHandler == nil {
+		w.criticalErrorHandler = pipeline.NoopCriticalErrorHandler
+	}
+
 	accumBuf := make([]byte, 0, readBufferSize)
 	readBuf := make([]byte, readBufferSize)
 	shouldCheckMax := w.maxEventSize != 0
@@ -74,7 +81,8 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 		job.mu.Unlock()
 
 		if isDone {
-			logger.Panicf("job is done, why worker should work?")
+			w.criticalErrorHandler.OnCriticalError(fmt.Errorf("job is done, why worker should work?"))
+			return
 		}
 
 		isEOFReached := false
@@ -142,7 +150,8 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 				}
 				if !(job.isCompressed && (err == io.EOF || err == io.ErrUnexpectedEOF)) {
 					// except EOF-errors on compressed file
-					logger.Fatalf("file %d:%s read error, %s read=%d", sourceID, sourceName, err.Error(), n)
+					w.criticalErrorHandler.OnCriticalError(fmt.Errorf("file %d:%s read error, %s read=%d", sourceID, sourceName, err.Error(), n))
+					return
 				}
 			}
 
@@ -208,7 +217,8 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 		if isEOFReached {
 			err := w.processEOF(file, job, jobProvider, lastOffset+readTotal)
 			if err != nil {
-				logger.Fatalf("file %d:%s stat error: %s", sourceID, sourceName, err.Error())
+				w.criticalErrorHandler.OnCriticalError(fmt.Errorf("file %d:%s stat error: %s", sourceID, sourceName, err.Error()))
+				return
 			}
 		} else {
 			// put job in the end of queue.

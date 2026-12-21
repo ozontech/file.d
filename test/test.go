@@ -248,9 +248,10 @@ func newLogger() *zap.SugaredLogger {
 
 func newDefaultParams() pipeline.PluginDefaultParams {
 	return pipeline.PluginDefaultParams{
-		PipelineName:     "test_pipeline",
-		PipelineSettings: &pipeline.Settings{},
-		MetricCtl:        metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0),
+		PipelineName:         "test_pipeline",
+		PipelineSettings:     &pipeline.Settings{},
+		MetricCtl:            metric.NewCtl("test", prometheus.NewRegistry(), time.Minute, 0),
+		CriticalErrorHandler: pipeline.NoopCriticalErrorHandler,
 	}
 }
 

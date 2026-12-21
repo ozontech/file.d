@@ -39,6 +39,8 @@ type Plugin struct {
 	logger     *zap.Logger
 	controller pipeline.OutputPluginController
 
+	criticalErrorHandler pipeline.CriticalErrorHandler
+
 	batcher      *pipeline.RetriableBatcher
 	avgEventSize int
 
@@ -243,6 +245,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger.Desugar()
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
 	p.config = config.(*Config)
 	p.registerMetrics(params.MetricCtl)
@@ -427,7 +430,10 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) err
 			const errMsg = "can't send to the http endpoint, non-retryable error occurred"
 			fields := []zap.Field{zap.Int("status_code", statusCode), zap.Error(err)}
 			if p.config.Strict {
-				p.logger.Fatal(errMsg, fields...)
+				// The pipeline is stopping: the batcher will skip committing this
+				// batch, so the failed events are re-read on restart (at-least-once).
+				p.criticalErrorHandler.OnCriticalError(fmt.Errorf("%s: %v", errMsg, err))
+				return nil
 			}
 			p.logger.Error(errMsg, fields...)
 			return nil

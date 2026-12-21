@@ -47,6 +47,8 @@ type PluginDefaultParams struct {
 	PipelineName     string
 	PipelineSettings *Settings
 	MetricCtl        *metric.Ctl
+
+	CriticalErrorHandler CriticalErrorHandler
 }
 
 type ActionPluginParams struct {

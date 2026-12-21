@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +40,8 @@ type Plugin struct {
 
 	logger     *zap.Logger
 	controller pipeline.OutputPluginController
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	batcher      *pipeline.RetriableBatcher
 	avgEventSize int
@@ -248,6 +251,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger.Desugar()
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
 	p.config = config.(*Config)
 	p.registerMetrics(params.MetricCtl)
@@ -256,6 +260,9 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 
 	if len(p.config.IndexValues) == 0 {
 		p.config.IndexValues = append(p.config.IndexValues, "@time")
+	}
+	if placeholders := strings.Count(p.config.IndexFormat, "%"); placeholders > len(p.config.IndexValues) {
+		return fmt.Errorf("count of placeholders and values isn't match: index_format has %d placeholder(s) but index_values has %d value(s)", placeholders, len(p.config.IndexValues))
 	}
 	if p.config.ReconnectInterval_ < 1 {
 		return fmt.Errorf("'reconnect_interval' can't be <1")
@@ -436,7 +443,10 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) err
 			const errMsg = "can't send to the elastic, non-retryable error occurred"
 			fields := []zap.Field{zap.Int("status_code", statusCode), zap.Error(err)}
 			if p.config.Strict {
-				p.logger.Fatal(errMsg, fields...)
+				// The pipeline is stopping: the batcher will skip committing this
+				// batch, so the failed events are re-read on restart (at-least-once).
+				p.criticalErrorHandler.OnCriticalError(fmt.Errorf("%s: %v", errMsg, err))
+				return nil
 			}
 			p.logger.Error(errMsg, fields...)
 			return nil
@@ -527,9 +537,6 @@ func (p *Plugin) appendIndexName(outBuf []byte, event *pipeline.Event) []byte {
 			continue
 		}
 
-		if replacements >= len(p.config.IndexValues) {
-			p.logger.Fatal("count of placeholders and values isn't match, check index_format/index_values config params")
-		}
 		value := p.config.IndexValues[replacements]
 		replacements++
 

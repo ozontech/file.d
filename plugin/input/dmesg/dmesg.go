@@ -26,6 +26,8 @@ type Plugin struct {
 	parser     kmsgparser.Parser
 	logger     *zap.SugaredLogger
 
+	criticalErrorHandler pipeline.CriticalErrorHandler
+
 	// plugin metrics
 	offsetErrorsMetric *metric.Counter
 }
@@ -59,6 +61,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	p.logger = params.Logger
 	p.config = config.(*Config)
 	p.controller = params.Controller
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.registerMetrics(params.MetricCtl)
 
 	p.state = &state{}
@@ -92,7 +95,7 @@ func (p *Plugin) read() {
 	go func() {
 		err := p.parser.Parse(messages)
 		if err != nil {
-			p.logger.Fatalf("parsing error occurred: %s", err.Error())
+			p.criticalErrorHandler.OnCriticalError(fmt.Errorf("parsing error occurred: %w", err))
 		}
 	}()
 

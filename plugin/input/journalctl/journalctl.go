@@ -94,10 +94,11 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	p.offInfo.Store(offInfo)
 
 	readConfig := &journalReaderConfig{
-		output:   p,
-		cursor:   offInfo.Cursor,
-		maxLines: p.config.MaxLines,
-		logger:   p.logger,
+		output:               p,
+		cursor:               offInfo.Cursor,
+		maxLines:             p.config.MaxLines,
+		logger:               p.logger,
+		criticalErrorHandler: params.CriticalErrorHandler,
 	}
 	p.reader = newJournalReader(readConfig, p.readerErrorsMetric)
 	p.reader.args = append(p.reader.args, p.config.JournalArgs...)

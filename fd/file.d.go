@@ -38,6 +38,8 @@ type FileD struct {
 	shouldStop atomic.Bool
 	ready      atomic.Bool
 
+	criticalErrCh chan error
+
 	// file_d metrics
 
 	versionMetric *metric.GaugeVec
@@ -45,11 +47,12 @@ type FileD struct {
 
 func New(config *cfg.Config, httpAddr string) *FileD {
 	return &FileD{
-		config:    config,
-		httpAddr:  httpAddr,
-		mux:       http.NewServeMux(),
-		plugins:   DefaultPluginRegistry,
-		Pipelines: make([]*pipeline.Pipeline, 0),
+		config:        config,
+		httpAddr:      httpAddr,
+		mux:           http.NewServeMux(),
+		plugins:       DefaultPluginRegistry,
+		Pipelines:     make([]*pipeline.Pipeline, 0),
+		criticalErrCh: make(chan error, 1),
 	}
 }
 
@@ -145,6 +148,7 @@ func (f *FileD) addPipeline(name string, config *cfg.PipelineConfig) error {
 	if err != nil {
 		return fmt.Errorf("failed to create pipeline: %w", err)
 	}
+	p.SetCriticalErrorHandler(f)
 
 	err = f.setupInput(p, config, values)
 	if err != nil {
@@ -361,6 +365,25 @@ func (f *FileD) getStaticInfo(pipelineConfig *cfg.PipelineConfig, pluginKind pip
 	}
 
 	return &infoCopy, nil
+}
+
+// OnCriticalError implements pipeline.CriticalErrorHandler.
+// It logs the error, marks FileD as stopping and notifies the main run loop
+// so it can perform a graceful shutdown of all pipelines.
+func (f *FileD) OnCriticalError(err error) {
+	logger.Errorf("critical error occurred, file.d is going to stop: %s", err)
+	f.shouldStop.Store(true)
+
+	select {
+	case f.criticalErrCh <- err:
+	default:
+	}
+}
+
+// CriticalErrors returns the channel that receives critical errors reported
+// by plugins. The main run loop listens on this channel and initiates shutdown.
+func (f *FileD) CriticalErrors() <-chan error {
+	return f.criticalErrCh
 }
 
 func (f *FileD) Stop(ctx context.Context) error {

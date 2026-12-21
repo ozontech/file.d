@@ -5,7 +5,6 @@ import (
 
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
-	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 )
 
@@ -83,7 +82,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 func (p *Plugin) Start(config pipeline.AnyConfig, _ *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	if p.config == nil {
-		logger.Panicf("config is nil for the remove fields plugin")
+		return fmt.Errorf("config is nil for the remove fields plugin")
 	}
 
 	var err error
