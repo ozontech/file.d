@@ -325,8 +325,6 @@ func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.Outp
 	p.defaultClient = defaultClient
 	p.clients = clients
 
-	// dynamicDirs needs defaultClient set.
-	dynamicDirs := p.getDynamicDirsArtifacts(targetDirs)
 	// file for each bucket.
 	fileNames := p.getFileNames(outPlugCount)
 
@@ -345,9 +343,6 @@ func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.Outp
 	if err != nil {
 		p.logger.Fatal("can't start plugin", zap.Error(err))
 	}
-
-	p.uploadExistingFiles(targetDirs, dynamicDirs, fileNames)
-	p.logger.Info("old files uploaded")
 }
 
 func (p *Plugin) Stop() {
