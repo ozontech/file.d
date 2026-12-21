@@ -101,7 +101,7 @@ func (f *FileD) createRegistry() error {
 func (f *FileD) startPipelines() error {
 	var err error
 	for name, config := range f.config.Pipelines {
-		if err = f.addPipeline(name, config); err != nil {
+		if err := f.addPipeline(name, config); err != nil {
 			return err
 		}
 	}
@@ -160,12 +160,11 @@ func (f *FileD) addPipeline(name string, config *cfg.PipelineConfig) error {
 		return fmt.Errorf("failed to create pipeline %q: %w", name, err)
 	}
 
-	err = f.setupOutput(p, config, values)
-	if err != nil {
+	if err = f.setupOutput(p, config, values); err != nil {
 		return fmt.Errorf("failed to create pipeline %q: %w", name, err)
 	}
 
-	if err = p.SetupHTTPHandlers(mux); err != nil {
+	if err := p.SetupHTTPHandlers(mux); err != nil {
 		return err
 	}
 

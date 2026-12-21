@@ -227,7 +227,7 @@ func start() <-chan startResult {
 	return resultCh
 }
 
-func stop(fileD *fd.FileD, timeout time.Duration) error {
+func stop(fileD *fd.FileD, timeout time.Duration) error { //nolint:unparam
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return fileD.Stop(ctx)

@@ -116,8 +116,8 @@ func TestBatcherSkipsCommitWhenControllerStops(t *testing.T) {
 	tail.shouldStop.Store(true)
 
 	batcher := NewBatcher(BatcherOptions{
-		PipelineName:   "test",
-		OutputType:     "devnull",
+		PipelineName: "test",
+		OutputType:   "devnull",
 		OutFn: func(_ *WorkerData, _ *Batch) {
 			outCount.Add(1)
 		},

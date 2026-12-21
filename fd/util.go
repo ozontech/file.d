@@ -371,7 +371,7 @@ func makeActionJSON(actionJSON *simplejson.Json) ([]byte, error) {
 	actionJSON.Del("metric_skip_status")
 	actionJSON.Del("match_invert")
 	actionJSON.Del("do_if")
-	
+
 	configJson, err := actionJSON.Encode()
 	if err != nil {
 		return nil, fmt.Errorf("failed encode: %w", err)
