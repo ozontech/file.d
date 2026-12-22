@@ -2,16 +2,17 @@ package http
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/klauspost/compress/gzip"
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/fd"
@@ -217,6 +218,8 @@ type CORSConfig struct {
 
 	allowedOriginsDomains []originDomain
 	allowedOriginsAll     bool
+	allowedHeadersJoined  string
+	exposedHeadersJoined  string
 }
 
 func (c *CORSConfig) getAllowedByOrigin(origin string) string {
@@ -260,6 +263,8 @@ func (c *CORSConfig) prepareAllowedOrigins() error {
 			domain: ao,
 		})
 	}
+	c.allowedHeadersJoined = strings.Join(c.AllowedHeaders, ",")
+	c.exposedHeadersJoined = strings.Join(c.ExposedHeaders, ",")
 	return nil
 }
 
@@ -389,17 +394,17 @@ func (p *Plugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		allowOrigin,
 	)
 
-	if len(p.config.CORS.AllowedHeaders) > 0 {
+	if p.config.CORS.allowedHeadersJoined != "" {
 		w.Header().Set(
 			"Access-Control-Allow-Headers",
-			strings.Join(p.config.CORS.AllowedHeaders, ","),
+			p.config.CORS.allowedHeadersJoined,
 		)
 	}
 
-	if len(p.config.CORS.ExposedHeaders) > 0 {
+	if p.config.CORS.exposedHeadersJoined != "" {
 		w.Header().Set(
 			"Access-Control-Exposed-Headers",
-			strings.Join(p.config.CORS.ExposedHeaders, ","),
+			p.config.CORS.exposedHeadersJoined,
 		)
 	}
 
@@ -683,16 +688,17 @@ type metaInformation struct {
 	login      string
 	remoteAddr net.IP
 	request    *http.Request
-	params     url.Values
+	key        uint64
 }
 
 func newMetaInformation(login string, ip net.IP, r *http.Request) metaInformation {
-	return metaInformation{
+	m := metaInformation{
 		login:      login,
 		remoteAddr: ip,
 		request:    r,
-		params:     r.URL.Query(),
 	}
+	m.key = m.cacheKey()
+	return m
 }
 
 func (m metaInformation) GetData() map[string]any {
@@ -700,25 +706,59 @@ func (m metaInformation) GetData() map[string]any {
 		"login":        m.login,
 		"remote_addr":  m.remoteAddr,
 		"request":      m.request,
-		"params":       m.params,
+		"params":       m.request.URL.Query(),
 		"headers":      m.request.Header,
-		"request_uuid": m.cacheKey(),
+		"request_uuid": m.key,
 	}
 }
 
 func (m metaInformation) GetCacheKey() uint64 {
-	return m.cacheKey()
+	return m.key
 }
 
-func (m metaInformation) cacheKey() uint64 {
-	contentLength := strconv.FormatInt(m.request.ContentLength, 10)
+// NUL cannot appear in header keys/values or the raw query, so it is an unambiguous separator.
+var cacheKeySeparator = []byte{0}
 
-	return metadata.Hash(
-		contentLength,
-		m.params.Encode(),
-		m.remoteAddr.String(),
-		url.Values(m.request.Header).Encode(),
-	)
+// cacheKey computes the key without allocating encoded copies of the request
+// params and headers (unlike url.Values.Encode). Header keys are combined in an
+// order-independent way, so no sorting or escaping is required.
+func (m metaInformation) cacheKey() uint64 {
+	h := xxhash.New()
+
+	var numBuf [20]byte
+	_, _ = h.Write(strconv.AppendInt(numBuf[:0], m.request.ContentLength, 10))
+	_, _ = h.Write(cacheKeySeparator)
+
+	// RawQuery is already encoded, so there is no need to parse and re-encode params.
+	_, _ = h.WriteString(m.request.URL.RawQuery)
+	_, _ = h.Write(cacheKeySeparator)
+
+	_, _ = h.WriteString(m.remoteAddr.String())
+	_, _ = h.Write(cacheKeySeparator)
+
+	hashHeaders(h, m.request.Header)
+
+	return h.Sum64()
+}
+
+func hashHeaders(h *xxhash.Digest, headers http.Header) {
+	var sum uint64
+	var headerDigest xxhash.Digest
+
+	for key, values := range headers {
+		headerDigest.Reset()
+		_, _ = headerDigest.WriteString(key)
+		for _, value := range values {
+			_, _ = headerDigest.Write(cacheKeySeparator)
+			_, _ = headerDigest.WriteString(value)
+		}
+		// XOR makes the result independent of the map iteration order.
+		sum ^= headerDigest.Sum64()
+	}
+
+	var sumBuf [8]byte
+	binary.LittleEndian.PutUint64(sumBuf[:], sum)
+	_, _ = h.Write(sumBuf[:])
 }
 
 /*{ meta-params
