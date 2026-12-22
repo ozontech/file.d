@@ -48,6 +48,12 @@ See the language reference and the list of built-in functions below.
 
 <br>
 
+**`discard_on_abort`** *`bool`* *`default=false`* 
+
+Discard event when the program is aborted.
+
+<br>
+
 
 ## Language
 A program is a list of expressions executed top to bottom for every event.

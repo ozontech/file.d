@@ -81,6 +81,11 @@ type Config struct {
 	// > The transformation program executed for every event.
 	// > See the language reference and the list of built-in functions below.
 	Source string `json:"source"` // *
+
+	// > @3@4@5@6
+	// >
+	// > Discard event when the program is aborted.
+	DiscardOnAbort bool `json:"discard_on_abort" default:"false"` // *
 }
 
 func init() {
@@ -139,6 +144,9 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 		if err != nil {
 			if errors.Is(err, core.AbortError) {
 				p.logger.Debug("transform program aborted")
+				if p.config.DiscardOnAbort {
+					return pipeline.ActionDiscard
+				}
 				return pipeline.ActionPass
 			}
 			p.logger.Error("transform runtime error", zap.String("position", expr.Pos().String()), zap.Error(err))
