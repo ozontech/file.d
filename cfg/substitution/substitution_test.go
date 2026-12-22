@@ -510,14 +510,13 @@ func TestParseSubstitution(t *testing.T) {
 		},
 		{
 			name:         "split_join_chain",
-			substitution: `${field|split_join("after", "[") | split_join("before", "]")|split_join("before", "=", ", ") | split_join("after_last", "-", ", ")|split_join("after", ":", ",")}`,
+			substitution: `${field|split_join("after", "items=") | split_join("before", "=", ", ") | split_join("after_last", "-", ", ")}`,
 			data:         [][]string{{"field"}},
 			filters: [][][]any{
 				{
-					{"after", "["},
-					{"before", "]"},
-					{"before", "=", ", ", "after_last", "-", ", "},
-					{"after", ":", ","},
+					{"after", "items="},
+					{"before", "=", ", "},
+					{"after_last", "-", ", "},
 				},
 			},
 		},
@@ -1057,17 +1056,20 @@ func TestFilterApply(t *testing.T) {
 	}
 }
 
-func TestSplitJoinList(t *testing.T) {
+func TestSplitJoinListAllocations(t *testing.T) {
 	ops, err := ParseSubstitution(`${field|split_join("before", "=", ",")|split_join("before_last", "-", ",")}`, nil, lg)
 	require.NoError(t, err)
-	require.Len(t, ops[0].Filters, 1)
+	require.Len(t, ops[0].Filters, 2)
 
 	src := []byte(strings.Repeat("x-y-123=555,", 99) + "orders--7=1")
 	buf := make([]byte, len(src))
 	var result []byte
 	allocs := testing.AllocsPerRun(100, func() {
 		copy(buf, src)
-		result = ops[0].Filters[0].Apply(buf, buf)
+		result = buf
+		for _, filter := range ops[0].Filters {
+			result = filter.Apply(result, result)
+		}
 	})
 	assert.Equal(t, strings.Repeat("x-y,", 99)+"orders-", string(result))
 	assert.Zero(t, allocs)

@@ -45,21 +45,11 @@ func parseFilterOps(substitution string, pipePos, endPos int, filterBuf []byte, 
 			filterBuf = make([]byte, 0, bufInitSize)
 		}
 		filterOp.setBuffer(filterBuf)
-		filterOps = appendFilterOp(filterOps, filterOp)
+		filterOps = append(filterOps, filterOp)
 		offset = pipePos + 1 + filterEndPos
 		pipePos = indexRuneInExpr(substitution[offset:endPos], '|', true, false)
 	}
 	return filterOps, nil
-}
-
-func appendFilterOp(ops []FieldFilter, op FieldFilter) []FieldFilter {
-	if next, ok := op.(*SplitJoinFilter); ok && len(ops) > 0 {
-		if prev, ok := ops[len(ops)-1].(*SplitJoinFilter); ok && prev.canMerge(next) {
-			prev.steps = append(prev.steps, next.steps...)
-			return ops
-		}
-	}
-	return append(ops, op)
 }
 
 // parseFilter parses filter data from string with filter args if present in format "<filter-name>(<arg1>, <arg2>, ...)".

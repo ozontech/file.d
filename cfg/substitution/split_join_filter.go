@@ -7,50 +7,32 @@ import (
 	"slices"
 )
 
-type splitJoinStep struct {
-	delimiter   []byte
-	last, after bool
-}
-
-// SplitJoinFilter selects a substring of a field or of each item in a list.
+// SplitJoinFilter selects text on one side of a delimiter in a field or in each list item
 type SplitJoinFilter struct {
+	delimiter     []byte
 	itemSeparator []byte
-	steps         []splitJoinStep
+	last          bool
+	after         bool
 }
 
-func (f *SplitJoinFilter) canMerge(next *SplitJoinFilter) bool {
-	sep := f.itemSeparator
-	if len(sep) == 0 || !bytes.Equal(sep, next.itemSeparator) {
-		return false
-	}
-	// Shortening an item can shift a separator that overlaps itself.
-	// For example, joining "a;" and "b" with ";;" splits back into "a" and ";b".
-	for i := 1; i < len(sep); i++ {
-		if bytes.HasPrefix(sep, sep[i:]) {
-			return false
-		}
-	}
-	return true
-}
-
-func (s *splitJoinStep) selectPart(src []byte, list bool) []byte {
+func (f *SplitJoinFilter) selectPart(src []byte) []byte {
 	var i int
-	if s.last {
-		i = bytes.LastIndex(src, s.delimiter)
+	if f.last {
+		i = bytes.LastIndex(src, f.delimiter)
 	} else {
-		i = bytes.Index(src, s.delimiter)
+		i = bytes.Index(src, f.delimiter)
 	}
 	if i < 0 {
 		return nil
 	}
-	left, right := src[:i], src[i+len(s.delimiter):]
-	if list {
+	left, right := src[:i], src[i+len(f.delimiter):]
+	if len(f.itemSeparator) > 0 {
 		left, right = bytes.TrimSpace(left), bytes.TrimSpace(right)
 		if len(left) == 0 || len(right) == 0 {
 			return nil
 		}
 	}
-	if s.after {
+	if f.after {
 		return right
 	}
 	return left
@@ -59,21 +41,20 @@ func (s *splitJoinStep) selectPart(src []byte, list bool) []byte {
 func (f *SplitJoinFilter) Apply(src, dst []byte) []byte {
 	dst = dst[:0]
 	if len(f.itemSeparator) == 0 {
-		return append(dst, f.steps[0].selectPart(src, false)...)
+		return append(dst, f.selectPart(src)...)
 	}
-	// Each output is a substring of the input item. Writing in place
-	// cannot overwrite an unread item when the separator stays the same.
+
+	// each item shrinks and the separator stays the same, so writing
+	// in place cannot overwrite unread input
 	for item := range bytes.SplitSeq(src, f.itemSeparator) {
-		for i := range f.steps {
-			item = f.steps[i].selectPart(item, true)
-			if len(item) == 0 {
-				return dst[:0]
-			}
+		part := f.selectPart(item)
+		if len(part) == 0 {
+			return dst[:0]
 		}
 		if len(dst) > 0 {
 			dst = append(dst, f.itemSeparator...)
 		}
-		dst = append(dst, item...)
+		dst = append(dst, part...)
 	}
 	return dst
 }
@@ -81,19 +62,16 @@ func (f *SplitJoinFilter) Apply(src, dst []byte) []byte {
 func (f *SplitJoinFilter) setBuffer([]byte) {}
 
 func (f *SplitJoinFilter) compareArgs(want []any) error {
-	got := make([]any, 0, 3*len(f.steps))
-	for _, step := range f.steps {
-		mode := "before"
-		if step.after {
-			mode = "after"
-		}
-		if step.last {
-			mode += "_last"
-		}
-		got = append(got, mode, string(step.delimiter))
-		if len(f.itemSeparator) > 0 {
-			got = append(got, string(f.itemSeparator))
-		}
+	mode := "before"
+	if f.after {
+		mode = "after"
+	}
+	if f.last {
+		mode += "_last"
+	}
+	got := []any{mode, string(f.delimiter)}
+	if len(f.itemSeparator) > 0 {
+		got = append(got, string(f.itemSeparator))
 	}
 	if !slices.Equal(got, want) {
 		return fmt.Errorf("wrong split_join filter arguments, want=%v got=%v", want, got)
@@ -116,21 +94,21 @@ func parseSplitJoinFilter(data string, offset int) (FieldFilter, int, error) {
 			return nil, filterEndPos, fmt.Errorf("split_join argument %d must be a non-empty string", i+1)
 		}
 	}
-	step := splitJoinStep{delimiter: []byte(values[1])}
+	filter := &SplitJoinFilter{
+		delimiter:     []byte(values[1]),
+		itemSeparator: []byte(values[2]),
+	}
 	switch values[0] {
 	case "before":
 	case "after":
-		step.after = true
+		filter.after = true
 	case "before_last":
-		step.last = true
+		filter.last = true
 	case "after_last":
-		step.last = true
-		step.after = true
+		filter.last = true
+		filter.after = true
 	default:
 		return nil, filterEndPos, fmt.Errorf("unknown split_join mode %q", values[0])
 	}
-	return &SplitJoinFilter{
-		itemSeparator: []byte(values[2]),
-		steps:         []splitJoinStep{step},
-	}, filterEndPos, nil
+	return filter, filterEndPos, nil
 }

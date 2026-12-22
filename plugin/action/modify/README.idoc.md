@@ -41,7 +41,6 @@ Without `itemSeparator`, the filter preserves whitespace in the selected text.
   It joins the selected parts with the same separator in their original order.
   If any item lacks the delimiter or either part is empty after trimming, the entire result is empty.
   The filter treats the parts as text and preserves values such as `02` and `x`.
-  Consecutive steps with the same item separator run in one pass unless the separator can overlap itself, as in `;;`.
 
 + `replace filter` - `replace(old string, new string, count int)`, replaces the first `count` non-overlapping instances of `old` by `new`.
 If `count < 0`, there is no limit on the number of replacements.
@@ -162,7 +161,8 @@ Changing the mode selects a different part of the path.
 **Example split_join on a list**
 
 Given `{"request":"partitionSizes=[orders-02=4, user-events-x=foo]"}`, the first two filters extract the text between the brackets.
-The next two filters take the key before `=` and keep the text after its last `-` for each item.
+The third filter takes the text before `=` in each item and joins the keys into `orders-02,user-events-x`.
+The last filter splits this string on commas and keeps the text after the last `-` in each key.
 
 ```yaml
 - type: modify
