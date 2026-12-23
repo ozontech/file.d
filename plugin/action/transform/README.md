@@ -180,6 +180,14 @@ are required; named arguments are optional and fall back to their defaults:
   .msg = "code is " + to_string(.code)
   ```
 
++ `to_int(value, default: null)` — converts string value to its int representation.
+  if `default` is set to integer value, it will be returned in case of a conversion error;
+  otherwise, a runtime error will occur:
+  ```
+  .percent = 0.01 * to_int("30") # 0.3
+  .percent = 0.01 * to_int("1oo", default: 20) # 0.2
+  ```
+
 + `parse_regex(value, pattern, numeric_groups: false)` — matches the string
   against a regular expression and returns an object of its named groups
   `(?P<name>...)`, or `null` when the value does not match (unnamed groups are
