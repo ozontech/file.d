@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/ozontech/file.d/fd"
+	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/plugin/action/transform/compiler"
 	"github.com/ozontech/file.d/plugin/action/transform/core"
@@ -71,6 +72,8 @@ type Plugin struct {
 	program          Program
 	logger           *zap.Logger
 	pluginController pipeline.ActionPluginController
+
+	abortsCount *metric.Counter
 }
 
 // ! config-params
@@ -103,6 +106,11 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 	p.pluginController = params.Controller
+
+	p.abortsCount = params.MetricCtl.RegisterCounter(
+		"transform_aborts_count_total",
+		"total count of aborted programs",
+	)
 
 	cacheKey := fmt.Sprintf("%s_%d", params.PipelineName, params.Index)
 
@@ -144,6 +152,8 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 		if err != nil {
 			if errors.Is(err, core.AbortError) {
 				p.logger.Debug("transform program aborted")
+				p.abortsCount.Inc()
+
 				if p.config.DiscardOnAbort {
 					return pipeline.ActionDiscard
 				}
