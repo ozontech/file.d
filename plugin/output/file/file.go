@@ -505,9 +505,7 @@ func (p *Plugin) sealUpExpired(now time.Time) time.Duration {
 			next = min(next, active.sealUpAt.Sub(now))
 			continue
 		}
-		if p.sealUpFile(now, active, nil, path) {
-			idxChanged = true
-		}
+		idxChanged = p.sealUpFile(now, active, nil, path)
 	}
 
 	if idxChanged {
