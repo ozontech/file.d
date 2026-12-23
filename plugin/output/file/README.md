@@ -83,7 +83,7 @@ After a write error, fall with a non-zero exit code or skip the batch.
 
 <br>
 
-**`max_files`** *`int`* *`default=0`* 
+**`max_files`** *`int`* *`default=16384`* 
 
 The max amount of opened files for dynamic paths. Zero disables the limit.
 When `max_files` is exceeded, the plugin seals the file with the earliest rotation time before opening a new path.
