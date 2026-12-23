@@ -119,6 +119,8 @@ if .level == "DEBUG" {
 
 `abort` only stops the transform program — the event itself continues down the pipeline.
 
+If `discard_on_abort` config param is set to `true`, the event will be discarded when the program is aborted.
+
 ## Functions
 Functions are called with positional and named arguments. Positional arguments
 are required; named arguments are optional and fall back to their defaults:
