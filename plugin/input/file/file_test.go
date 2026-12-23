@@ -536,8 +536,17 @@ func TestReadCompressed(t *testing.T) {
 			}
 		},
 		Act: func(p *pipeline.Pipeline) {
-			file := createTempLZ4File()
-			addEventsToLZ4File(file, events)
+			// Write the lz4 file outside the watched dir and then atomically
+			// rename it into place. The watcher fires only for the final,
+			// fully-written and closed file, so the worker never sees a file
+			// that is still being written and doesn't spin in isFileBeingWritten.
+			tmpFile := path.Join(os.TempDir(), uuid.NewV4().String()+".lz4.tmp")
+			addEventsToLZ4File(tmpFile, events)
+
+			file := path.Join(filesDir, uuid.NewV4().String()+".lz4")
+			if err := os.Rename(tmpFile, file); err != nil {
+				panic(err.Error())
+			}
 		},
 		Assert: func(p *pipeline.Pipeline) {
 			assert.Equal(t, eventCount, p.GetEventsTotal(), "wrong event count")
