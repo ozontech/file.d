@@ -40,7 +40,8 @@ type Plugin struct {
 
 	compressorPool sync.Pool
 	openFiles      map[string]*activeFile
-	nextIdxByPath  map[string]int
+	nextIdxByPath  map[string]sealIndex
+	nextIdxCleanup time.Time
 	sealIdxFile    string // stores the next file index for each target path
 	staticPath     string // empty when the path depends on event fields or dates
 	pathOps        []substitution.SubstitutionOp
@@ -68,6 +69,11 @@ type workerState struct {
 	pathOps      []substitution.SubstitutionOp
 	pathBuf      []byte
 	eventsByPath map[string]*[]*pipeline.Event
+}
+
+type sealIndex struct {
+	NextIdx    int   `json:"next_idx"`
+	LastUsedAt int64 `json:"last_used_at"`
 }
 
 const (
@@ -154,6 +160,19 @@ type Config struct {
 	// >
 	// > After a write error, fall with a non-zero exit code or skip the batch.
 	FatalOnFailedWrite bool `json:"fatal_on_failed_write" default:"true"` // *
+
+	// > @3@4@5@6
+	// >
+	// > The max amount of opened files for dynamic paths. Zero disables the limit.
+	// > When `max_files` is exceeded, the plugin seals the file with the earliest rotation time before opening a new path.
+	// > Also, it checks your system's file descriptors limit: `ulimit -n`.
+	MaxFiles int `json:"max_files" default:"0"` // *
+
+	// > @3@4@5@6
+	// >
+	// > How long to keep file indexes for inactive paths. Zero disables cleanup.
+	SealIdxTTL  cfg.Duration `json:"seal_idx_ttl" default:"0s" parse:"duration"` // *
+	SealIdxTTL_ time.Duration
 }
 
 func init() {
@@ -173,7 +192,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.config = config.(*Config)
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
 	p.openFiles = make(map[string]*activeFile)
-	p.nextIdxByPath = make(map[string]int)
+	p.nextIdxByPath = make(map[string]sealIndex)
+	p.nextIdxCleanup = time.Time{}
 	p.sealIdxFile = filepath.Join(prefixDir(p.config.TargetFile), "seal_idx.json")
 	p.loadSealIdx()
 	p.sealUpTickerDone = make(chan struct{})
@@ -215,7 +235,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 
 	if !hasDynamicFields {
 		p.staticPath = string(p.buildTargetPath(nil, pathOps, nil))
-		p.openFiles[p.staticPath] = p.openActive(p.staticPath)
+		p.openFiles[p.staticPath] = p.openActive(p.staticPath, false)
 	}
 
 	go func() {
@@ -322,7 +342,22 @@ func (p *Plugin) write(path string, data []byte) {
 	defer p.mu.Unlock()
 	active, ok := p.openFiles[path]
 	if !ok {
-		active = p.openActive(path)
+		idxChanged := false
+		if p.config.MaxFiles > 0 && len(p.openFiles) >= p.config.MaxFiles {
+			var oldestPath string
+			var oldest *activeFile
+
+			for filePath, file := range p.openFiles {
+				if oldest == nil || file.sealUpAt.Before(oldest.sealUpAt) {
+					oldestPath = filePath
+					oldest = file
+				}
+			}
+
+			p.logger.Warnf("max_files=%d exceeded, sealing the file with the earliest rotation time: %s", p.config.MaxFiles, oldestPath)
+			idxChanged = p.sealUpFile(time.Now(), oldest, nil, oldestPath)
+		}
+		active = p.openActive(path, idxChanged)
 		p.openFiles[path] = active
 	}
 	if err := p.appendToFile(active, data); err != nil {
@@ -368,7 +403,7 @@ func (a *activeFile) rollbackWrite(c compressor, size int64, writeErr error) err
 	return writeErr
 }
 
-func (p *Plugin) openActive(targetPath string) *activeFile {
+func (p *Plugin) openActive(targetPath string, idxChanged bool) *activeFile {
 	dir, nameWithExt := filepath.Split(targetPath)
 	ext := filepath.Ext(nameWithExt)
 
@@ -416,11 +451,10 @@ func (p *Plugin) openActive(targetPath string) *activeFile {
 		if err != nil {
 			p.logger.Panicf("can't get info about file %s: %s", filepath.Join(active.dir, match.Name()), err)
 		}
-		p.sealUpFile(time.Now(), active, info)
+		p.sealUpFile(time.Now(), active, info, targetPath)
 	}
 
-	if active.sealUpIdx != initialIdx {
-		p.nextIdxByPath[targetPath] = active.sealUpIdx
+	if idxChanged || active.sealUpIdx != initialIdx {
 		p.saveSealIdx()
 	}
 
@@ -446,34 +480,34 @@ func (p *Plugin) sealUpExpired(now time.Time) time.Duration {
 
 	next := p.config.RetentionInterval_
 	idxChanged := false
+
+	if ttl := p.config.SealIdxTTL_; p.staticPath == "" && ttl > 0 {
+		if !now.Before(p.nextIdxCleanup) {
+			cutoff := now.Add(-ttl).Unix()
+
+			for path, idx := range p.nextIdxByPath {
+				if idx.LastUsedAt > cutoff {
+					continue
+				}
+				if _, open := p.openFiles[path]; !open {
+					delete(p.nextIdxByPath, path)
+					idxChanged = true
+				}
+			}
+			p.nextIdxCleanup = now.Add(ttl)
+		}
+
+		next = min(next, p.nextIdxCleanup.Sub(now))
+	}
+
 	for path, active := range p.openFiles {
 		if active.sealUpAt.After(now) {
 			next = min(next, active.sealUpAt.Sub(now))
 			continue
 		}
-
-		info, err := active.file.Stat()
-		if err != nil {
-			p.logger.Panicf("can't get info about file %s: %s", active.file.Name(), err)
-		}
-		sealed := p.sealUpFile(now, active, info)
-
-		if p.staticPath == "" {
-			p.nextIdxByPath[path] = active.sealUpIdx
+		if p.sealUpFile(now, active, nil, path) {
 			idxChanged = true
-			delete(p.openFiles, path)
-			continue
 		}
-
-		if sealed {
-			p.createNew(active, now)
-			p.nextIdxByPath[path] = active.sealUpIdx
-			idxChanged = true
-		} else {
-			// empty file with static path: keep writing into it, check on the next tick
-			active.sealUpAt = now.Add(p.config.RetentionInterval_)
-		}
-		next = min(next, active.sealUpAt.Sub(now))
 	}
 
 	if idxChanged {
@@ -484,9 +518,15 @@ func (p *Plugin) sealUpExpired(now time.Time) time.Duration {
 }
 
 // sealUpFile closes and renames the file: app.log -> app_<idx>_<time>.log, returns false for an empty file.
-func (p *Plugin) sealUpFile(now time.Time, active *activeFile, info os.FileInfo) bool {
+func (p *Plugin) sealUpFile(now time.Time, active *activeFile, info os.FileInfo, path string) bool {
 	if active.file != nil {
+		var err error
+		info, err = active.file.Stat()
+		if err != nil {
+			p.logger.Panicf("can't get info about file %s: %s", active.file.Name(), err)
+		}
 		if info.Size() == 0 && p.staticPath != "" {
+			active.sealUpAt = now.Add(p.config.RetentionInterval_)
 			return false
 		}
 		if err := active.file.Close(); err != nil {
@@ -499,20 +539,35 @@ func (p *Plugin) sealUpFile(now time.Time, active *activeFile, info os.FileInfo)
 		if err := os.Remove(oldPath); err != nil {
 			p.logger.Panicf("can't remove empty file %s: %s", oldPath, err)
 		}
-		return false
+		if active.file == nil {
+			return false
+		}
+	} else {
+		sealedName := fmt.Sprintf("%s%s%d%s%s%s", active.name, fileNameSeparator, active.sealUpIdx, fileNameSeparator, now.Format(p.config.TimeLayout), active.ext)
+		sealedPath := filepath.Join(active.dir, sealedName)
+		if err := os.Rename(oldPath, sealedPath); err != nil {
+			p.logger.Panicf("can't rename %s to %s: %s", oldPath, sealedPath, err)
+		}
+		active.sealUpIdx++
+
+		p.logger.Infof("sealing file, newFilePath=%s", sealedPath)
+
+		if p.SealUpCallback != nil {
+			go p.SealUpCallback(sealedPath)
+		}
 	}
 
-	sealedName := fmt.Sprintf("%s%s%d%s%s%s", active.name, fileNameSeparator, active.sealUpIdx, fileNameSeparator, now.Format(p.config.TimeLayout), active.ext)
-	sealedPath := filepath.Join(active.dir, sealedName)
-	if err := os.Rename(oldPath, sealedPath); err != nil {
-		p.logger.Panicf("can't rename %s to %s: %s", oldPath, sealedPath, err)
+	if active.file != nil {
+		if p.staticPath == "" {
+			delete(p.openFiles, path)
+		} else {
+			p.createNew(active, now)
+		}
 	}
-	active.sealUpIdx++
 
-	p.logger.Infof("sealing file, newFilePath=%s", sealedPath)
-
-	if p.SealUpCallback != nil {
-		go p.SealUpCallback(sealedPath)
+	p.nextIdxByPath[path] = sealIndex{
+		NextIdx:    active.sealUpIdx,
+		LastUsedAt: now.Unix(),
 	}
 
 	return true
@@ -538,7 +593,7 @@ func (p *Plugin) nextSealUpIdx(active *activeFile, targetPath string, matches []
 		}
 	}
 
-	return max(p.nextIdxByPath[targetPath], idx+1)
+	return max(p.nextIdxByPath[targetPath].NextIdx, idx+1)
 }
 
 var dateLayouts = map[byte]string{'y': "2006", 'm': "01", 'd': "02"}

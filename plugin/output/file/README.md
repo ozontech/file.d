@@ -83,5 +83,19 @@ After a write error, fall with a non-zero exit code or skip the batch.
 
 <br>
 
+**`max_files`** *`int`* *`default=0`* 
+
+The max amount of opened files for dynamic paths. Zero disables the limit.
+When `max_files` is exceeded, the plugin seals the file with the earliest rotation time before opening a new path.
+Also, it checks your system's file descriptors limit: `ulimit -n`.
+
+<br>
+
+**`seal_idx_ttl`** *`cfg.Duration`* *`default=0s`* 
+
+How long to keep file indexes for inactive paths. Zero disables cleanup.
+
+<br>
+
 
 <br>*Generated using [__insane-doc__](https://github.com/vitkovskii/insane-doc)*

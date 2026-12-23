@@ -91,7 +91,7 @@ func TestNextSealUpIdx(t *testing.T) {
 			dir, file := filepath.Split(dir + tt.targetFile)
 			createDir(t, dir)
 			p := newTestPlugin(t, &Config{TimeLayout: "01"})
-			p.nextIdxByPath = map[string]int{dir + file: tt.cached}
+			p.nextIdxByPath = map[string]sealIndex{dir + file: {NextIdx: tt.cached}}
 			matches, err := os.ReadDir(dir)
 			require.NoError(t, err)
 
