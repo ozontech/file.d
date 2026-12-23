@@ -195,7 +195,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.openFiles = make(map[string]*activeFile)
 	p.nextIdxByPath = make(map[string]sealIndex)
 	p.nextIdxCleanup = time.Time{}
-	p.sealIdxFile = filepath.Join(prefixDir(p.config.TargetFile), "seal_idx.json")
+	p.sealIdxFile = filepath.Join(prefixDir(p.config.TargetFile), "seal_idx_"+params.PipelineName+".json")
 	p.loadSealIdx()
 	p.sealUpTickerDone = make(chan struct{})
 
