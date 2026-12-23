@@ -11,6 +11,8 @@ Until it's sealed up, the file is named with its creation unix time:
 The path may contain `${field}` and `%y`, `%m`, `%d`.
 For example, if `target_file` is `/var/log/%y/%m/%d/${host}/file-d.log` file will be `/var/log/2006/01/02/host1/1893445200_file-d.log`
 Use only trusted or validated event fields in `target_file`. The plugin doesn't check field values for path traversal.
+Use a distinct `target_file` for each pipeline, plugins don't synchronize writes and rotation,
+so pipelines sharing a file will seal and overwrite each other's data.
 
 <br>
 
