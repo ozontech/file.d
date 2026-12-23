@@ -74,6 +74,7 @@ import (
 	_ "github.com/ozontech/file.d/plugin/output/splunk"
 	_ "github.com/ozontech/file.d/plugin/output/stdout"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // e2eTest is the general interface for e2e tests
@@ -216,7 +217,9 @@ func TestE2EStabilityWorkCase(t *testing.T) {
 		test := test
 		num := num
 		t.Run(test.name, func(t *testing.T) {
-			conf := cfg.NewConfigFromFiles([]string{test.cfgPath})
+			conf, err := cfg.NewConfigFromFiles([]string{test.cfgPath})
+			require.NoError(t, err)
+
 			if _, ok := conf.Pipelines[test.name]; !ok {
 				log.Fatalf("pipeline name must be named the same as the name of the test")
 			}
