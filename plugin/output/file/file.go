@@ -17,6 +17,7 @@ import (
 	"github.com/ozontech/file.d/cfg/substitution"
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
+	"github.com/ozontech/file.d/xtime"
 	"go.uber.org/zap"
 )
 
@@ -166,7 +167,7 @@ type Config struct {
 	// > The max amount of opened files for dynamic paths. Zero disables the limit.
 	// > When `max_files` is exceeded, the plugin seals the file with the earliest rotation time before opening a new path.
 	// > Also, it checks your system's file descriptors limit: `ulimit -n`.
-	MaxFiles int `json:"max_files" default:"0"` // *
+	MaxFiles int `json:"max_files" default:"16384"` // *
 
 	// > @3@4@5@6
 	// >
@@ -355,7 +356,7 @@ func (p *Plugin) write(path string, data []byte) {
 			}
 
 			p.logger.Warnf("max_files=%d exceeded, sealing the file with the earliest rotation time: %s", p.config.MaxFiles, oldestPath)
-			idxChanged = p.sealUpFile(time.Now(), oldest, nil, oldestPath)
+			idxChanged = p.sealUpFile(xtime.GetInaccurateTime(), oldest, nil, oldestPath)
 		}
 		active = p.openActive(path, idxChanged)
 		p.openFiles[path] = active
@@ -451,7 +452,7 @@ func (p *Plugin) openActive(targetPath string, idxChanged bool) *activeFile {
 		if err != nil {
 			p.logger.Panicf("can't get info about file %s: %s", filepath.Join(active.dir, match.Name()), err)
 		}
-		p.sealUpFile(time.Now(), active, info, targetPath)
+		p.sealUpFile(xtime.GetInaccurateTime(), active, info, targetPath)
 	}
 
 	if idxChanged || active.sealUpIdx != initialIdx {
@@ -608,7 +609,7 @@ func (p *Plugin) buildTargetPath(dst []byte, pathOps []substitution.Substitution
 				if parsed, err := time.Parse(p.config.TimeLayout, node); err == nil {
 					ts = parsed
 				} else {
-					ts = time.Now()
+					ts = xtime.GetInaccurateTime()
 				}
 			}
 			if len(dst) > 0 && dst[len(dst)-1] == '/' && strings.HasPrefix(raw, "/") {

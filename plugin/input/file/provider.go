@@ -272,6 +272,16 @@ func (jp *jobProvider) resolveMoveToDir() {
 		jp.logger.Fatalf("can't get absolute path for move_to_dir %s: %s", jp.config.MoveToDir, err)
 	}
 	moveToDir = filepath.Clean(moveToDir)
+	jp.config.MoveToDir = moveToDir
+
+	if prefix, _, ok := strings.Cut(moveToDir, "%"); ok {
+		if strings.Count(moveToDir, "%") != strings.Count(moveToDir, "%y")+
+			strings.Count(moveToDir, "%m")+strings.Count(moveToDir, "%d") {
+			jp.logger.Fatalf("only %%y, %%m, %%d are supported after %% in move_to_dir: %s", moveToDir)
+		}
+		moveToDir = filepath.Dir(prefix)
+	}
+
 	if err = os.MkdirAll(moveToDir, os.ModePerm); err != nil {
 		jp.logger.Fatalf("can't create move_to_dir %s: %s", moveToDir, err)
 	}
@@ -300,8 +310,6 @@ func (jp *jobProvider) resolveMoveToDir() {
 			}
 		}
 	}
-
-	jp.config.MoveToDir = moveToDir
 }
 
 func (jp *jobProvider) start() {
@@ -732,7 +740,15 @@ func (jp *jobProvider) prepareMoveDestination(filename string) (string, error) {
 		return "", err
 	}
 
-	dst := filepath.Join(jp.config.MoveToDir, rel)
+	dir := jp.config.MoveToDir
+	if strings.Contains(dir, "%") {
+		now := xtime.GetInaccurateTime()
+		dir = strings.ReplaceAll(dir, "%y", now.Format("2006"))
+		dir = strings.ReplaceAll(dir, "%m", now.Format("01"))
+		dir = strings.ReplaceAll(dir, "%d", now.Format("02"))
+	}
+
+	dst := filepath.Join(dir, rel)
 	if err := os.MkdirAll(filepath.Dir(dst), os.ModePerm); err != nil {
 		return "", err
 	}
