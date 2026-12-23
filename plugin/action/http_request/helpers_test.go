@@ -41,14 +41,13 @@ func waitForServer(urlStr string) error {
 	return fmt.Errorf("server not ready within %s", time.Second)
 }
 
-// makeTestPlugin creates and starts a Plugin for testing against plain HTTP servers.
-func makeTestPlugin(t *testing.T, config *Config) *Plugin {
+// makeTestPluginParams builds action plugin params with a fresh logger and metrics registry.
+func makeTestPluginParams(t *testing.T) *pipeline.ActionPluginParams {
 	t.Helper()
-	parsedConfig := test.NewConfig(config, nil)
 	logger, _ := zap.NewDevelopment()
 	registry := prometheus.NewRegistry()
 	metricCtl := metric.NewCtl("action_http_request", registry, 0, 0)
-	params := &pipeline.ActionPluginParams{
+	return &pipeline.ActionPluginParams{
 		PluginDefaultParams: pipeline.PluginDefaultParams{
 			PipelineName:     "test",
 			PipelineSettings: &pipeline.Settings{},
@@ -56,9 +55,16 @@ func makeTestPlugin(t *testing.T, config *Config) *Plugin {
 		},
 		Logger: logger.Sugar(),
 	}
+}
+
+// makeTestPlugin creates and starts a Plugin for testing against plain HTTP servers.
+func makeTestPlugin(t *testing.T, config *Config) *Plugin {
+	t.Helper()
+	parsedConfig := test.NewConfig(config, nil)
+	params := makeTestPluginParams(t)
 
 	p := &Plugin{}
-	p.Start(parsedConfig, params)
+	require.NoError(t, p.Start(parsedConfig, params))
 	t.Cleanup(p.Stop)
 
 	return p
