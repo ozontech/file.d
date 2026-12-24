@@ -48,6 +48,12 @@ See the language reference and the list of built-in functions below.
 
 <br>
 
+**`discard_on_abort`** *`bool`* *`default=false`* 
+
+Discard event when the program is aborted.
+
+<br>
+
 
 ## Language
 A program is a list of expressions executed top to bottom for every event.
@@ -164,6 +170,10 @@ if .level == "DEBUG" {
 
 `abort` only stops the transform program — the event itself continues down the pipeline.
 
+If `discard_on_abort` config param is set to `true`, the event will be discarded when the program is aborted.
+
+The total number of aborted programs is available in the metric `file_d_pipeline_{pipeline}_transform_aborts_count_total`.
+
 ## Functions
 Functions are called with positional and named arguments. Positional arguments
 are required; named arguments are optional and fall back to their defaults:
@@ -178,6 +188,14 @@ are required; named arguments are optional and fall back to their defaults:
   becomes an empty string. Use it to build strings from non-string fields:
   ```
   .msg = "code is " + to_string(.code)
+  ```
+
++ `to_int(value, default: null)` — converts string value to its int representation.
+  if `default` is set to integer value, it will be returned in case of a conversion error;
+  otherwise, a runtime error will occur:
+  ```
+  .percent = 0.01 * to_int("30") # 0.3
+  .percent = 0.01 * to_int("1oo", default: 20) # 0.2
   ```
 
 + `parse_regex(value, pattern, numeric_groups: false)` — matches the string

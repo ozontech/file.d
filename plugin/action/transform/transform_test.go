@@ -13,15 +13,17 @@ import (
 )
 
 type eventCase struct {
-	in     string
-	fields map[string]string
+	in        string
+	fields    map[string]string
+	discarded bool
 }
 
 func TestLanguage(t *testing.T) {
 	tests := []struct {
-		name   string
-		source string
-		events []eventCase
+		name           string
+		source         string
+		discardOnAbort bool
+		events         []eventCase
 	}{
 		{
 			name:   "assign",
@@ -164,6 +166,26 @@ func TestLanguage(t *testing.T) {
 				{
 					in:     `{"drop":true}`,
 					fields: map[string]string{"processed": ""},
+				},
+				{
+					in:     `{"drop":false}`,
+					fields: map[string]string{"processed": "true"},
+				},
+			},
+		},
+		{
+			name: "discard_on_abort",
+			source: `
+			if .drop == true {
+				abort
+			}
+			.processed = true
+		`,
+			discardOnAbort: true,
+			events: []eventCase{
+				{
+					in:        `{"drop":true}`,
+					discarded: true,
 				},
 				{
 					in:     `{"drop":false}`,
@@ -508,34 +530,48 @@ func TestLanguage(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			config := test.NewConfig(&Config{Source: tc.source}, nil)
+			config := test.NewConfig(&Config{
+				Source:         tc.source,
+				DiscardOnAbort: tc.discardOnAbort,
+			}, nil)
 			p, input, output := test.NewPipelineMock(
 				test.NewActionPluginStaticInfo(factory, config, pipeline.MatchModeAnd, nil, false),
 				"name",
 			)
 
 			wg := &sync.WaitGroup{}
-			outEvents := make([]string, 0, len(tc.events))
+
+			wantEventsCount := len(tc.events)
+			for _, e := range tc.events {
+				if e.discarded {
+					wantEventsCount--
+				}
+			}
+			outEvents := make([]string, 0, wantEventsCount)
 
 			output.SetOutFn(func(e *pipeline.Event) {
 				outEvents = append(outEvents, e.Root.EncodeToString())
 				wg.Done()
 			})
 
-			wg.Add(len(tc.events))
+			wg.Add(wantEventsCount)
 			for _, ev := range tc.events {
 				input.In(0, "test.log", test.NewOffset(0), []byte(ev.in))
 			}
 			wg.Wait()
 			p.Stop()
 
-			require.Equal(t, len(tc.events), len(outEvents), "wrong number of output events")
+			require.Equal(t, wantEventsCount, len(outEvents), "wrong number of output events")
 
 			root := insaneJSON.Spawn()
 			defer insaneJSON.Release(root)
 
+			j := 0
 			for i, ev := range tc.events {
-				err := root.DecodeString(outEvents[i])
+				if ev.discarded {
+					continue
+				}
+				err := root.DecodeString(outEvents[j])
 				require.NoError(t, err, "event %d: failed to decode output JSON", i)
 
 				for field, want := range ev.fields {
@@ -546,6 +582,7 @@ func TestLanguage(t *testing.T) {
 					}
 					assert.Equal(t, want, got, "event %d: field %q", i, field)
 				}
+				j++
 			}
 		})
 	}

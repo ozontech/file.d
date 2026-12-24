@@ -18,6 +18,14 @@ const (
 )
 
 func ParseTime(format, value string) (time.Time, error) {
+	return parseTime(format, value, nil)
+}
+
+func ParseTimeWithFallbackLocation(format, value string, fallbackLocation *time.Location) (time.Time, error) {
+	return parseTime(format, value, fallbackLocation)
+}
+
+func parseTime(format, value string, fallbackLocation *time.Location) (time.Time, error) {
 	switch format {
 	case UnixTime:
 		return parseUnixTime(value, unixTimeSec)
@@ -28,6 +36,10 @@ func ParseTime(format, value string) (time.Time, error) {
 	case UnixTimeNano:
 		return parseUnixTime(value, unixTimeNano)
 	default:
+		if fallbackLocation != nil {
+			return time.ParseInLocation(format, value, fallbackLocation)
+		}
+
 		return time.Parse(format, value)
 	}
 }
