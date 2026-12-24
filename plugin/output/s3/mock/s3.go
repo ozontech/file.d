@@ -10,6 +10,7 @@ import (
 
 	gomock "github.com/golang/mock/gomock"
 	minio "github.com/minio/minio-go"
+	pipeline "github.com/ozontech/file.d/pipeline"
 )
 
 // MockObjectStoreClient is a mock of ObjectStoreClient interface.
@@ -103,9 +104,11 @@ func (m *Mockcompressor) EXPECT() *MockcompressorMockRecorder {
 }
 
 // compress mocks base method.
-func (m *Mockcompressor) compress(archiveName, fileName string) {
+func (m *Mockcompressor) compress(archiveName, fileName string) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "compress", archiveName, fileName)
+	ret := m.ctrl.Call(m, "compress", archiveName, fileName)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // compress indicates an expected call of compress.
@@ -154,4 +157,16 @@ func (m *Mockcompressor) getObjectOptions() minio.PutObjectOptions {
 func (mr *MockcompressorMockRecorder) getObjectOptions() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "getObjectOptions", reflect.TypeOf((*Mockcompressor)(nil).getObjectOptions))
+}
+
+// setCriticalErrorHandler mocks base method.
+func (m *Mockcompressor) setCriticalErrorHandler(arg0 pipeline.CriticalErrorHandler) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "setCriticalErrorHandler", arg0)
+}
+
+// setCriticalErrorHandler indicates an expected call of setCriticalErrorHandler.
+func (mr *MockcompressorMockRecorder) setCriticalErrorHandler(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "setCriticalErrorHandler", reflect.TypeOf((*Mockcompressor)(nil).setCriticalErrorHandler), arg0)
 }

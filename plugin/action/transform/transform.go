@@ -94,7 +94,7 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 	p.pluginController = params.Controller
@@ -109,16 +109,16 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		p.logger.Info("create transform compiler")
 		cmp, err := compiler.NewCompiler(p.config.Source)
 		if err != nil {
-			p.logger.Fatal("failed to create compiler", zap.Error(err))
+			return fmt.Errorf("failed to create compiler: %w", err)
 		}
 
 		exprs, err := cmp.Compile()
 		if err != nil {
-			p.logger.Fatal("compilation error", zap.Error(err))
+			return fmt.Errorf("compilation error: %w", err)
 		}
 
 		if err := compiler.ValidateCalls(exprs, stdlib.GetRegistry()); err != nil {
-			p.logger.Fatal("validation error", zap.Error(err))
+			return fmt.Errorf("validation error: %w", err)
 		}
 
 		program = Program{exprs}
@@ -126,6 +126,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	}
 
 	p.program = program
+
+	return nil
 }
 
 func (p *Plugin) Stop() {}

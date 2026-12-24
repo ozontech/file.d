@@ -1,6 +1,7 @@
 package event_to_metrics
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/ozontech/file.d/cfg"
@@ -291,12 +292,16 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 	p.pluginController = params.Controller
 
-	p.Metrics = prepareCheckersForMetrics(p.config.Metrics, p.logger)
+	metrics, err := prepareCheckersForMetrics(p.config.Metrics, p.logger)
+	if err != nil {
+		return fmt.Errorf("failed to prepare metrics: %w", err)
+	}
+	p.Metrics = metrics
 	p.metricIndices = make([]int, 0, len(p.Metrics))
 	p.metricDataList = make([]metricData, 0, len(p.Metrics))
 	for i := range p.Metrics {
@@ -313,9 +318,11 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		format = p.config.TimeFieldFormat
 	}
 	p.format = format
+
+	return nil
 }
 
-func prepareCheckersForMetrics(configMetrics []Metric, logger *zap.Logger) []Metric {
+func prepareCheckersForMetrics(configMetrics []Metric, _ *zap.Logger) ([]Metric, error) {
 	// Copy to avoid mutating the original config,
 	// which is shared across all processor instances.
 	metrics := make([]Metric, len(configMetrics))
@@ -327,11 +334,7 @@ func prepareCheckersForMetrics(configMetrics []Metric, logger *zap.Logger) []Met
 			var err error
 			m.DoIfChecker, err = doif.NewFromMap(m.DoIfCheckerMap)
 			if err != nil {
-				logger.Fatal(
-					"can't init do_if for metric",
-					zap.Error(err),
-					zap.String("metric_name", m.Name),
-				)
+				return nil, fmt.Errorf("can't init do_if for metric %q: %w", m.Name, err)
 			}
 		}
 
@@ -353,7 +356,7 @@ func prepareCheckersForMetrics(configMetrics []Metric, logger *zap.Logger) []Met
 		}
 	}
 
-	return metrics
+	return metrics, nil
 }
 
 func (p *Plugin) Stop() {

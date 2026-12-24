@@ -293,3 +293,29 @@ func TestPlugin_Stop(t *testing.T) {
 	// Stop should not panic
 	p.Stop()
 }
+
+func TestPlugin_StartValidationErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *Config
+	}{
+		{name: "unsupported scheme", config: &Config{Address: "ftp://example.com"}},
+		{name: "missing required template param", config: &Config{Address: "http://example.com/{{ .id }}"}},
+		{name: "invalid address template", config: &Config{Address: "http://example.com/{{ .id "}},
+		{name: "unknown success code", config: &Config{Address: "http://example.com", SuccessCodes: []int{999}}},
+		{name: "force http2 over http", config: &Config{Address: "http://example.com", ForceHTTP2: true}},
+		{name: "empty param selector", config: &Config{Address: "http://example.com", Params: map[string]string{"id": ""}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parsedConfig := test.NewConfig(tt.config, nil)
+			params := makeTestPluginParams(t)
+
+			p := &Plugin{}
+			// Start must return an error instead of panicking or exiting.
+			require.Error(t, p.Start(parsedConfig, params))
+			p.Stop()
+		})
+	}
+}

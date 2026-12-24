@@ -1,6 +1,7 @@
 package file
 
 import (
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -53,6 +54,8 @@ type jobProvider struct {
 
 	offsetsCommitted *atomic.Int64
 	logger           *zap.SugaredLogger
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	// provider metrics
 	possibleOffsetCorruptionMetric *metric.Counter
@@ -183,6 +186,7 @@ func NewJobProvider(config *Config, metrics *metricCollection, sugLogger *zap.Su
 		stopMaintenanceCh: make(chan bool, 1), // non-zero channel cause we don't wanna wait goroutine to stop
 
 		logger:                         sugLogger,
+		criticalErrorHandler:           pipeline.NoopCriticalErrorHandler,
 		possibleOffsetCorruptionMetric: metrics.possibleOffsetCorruptionMetric,
 		errorOpenFileMetric:            metrics.errorOpenFileMetric,
 		numberOfCurrentJobsMetric:      metrics.numberOfCurrentJobsMetric,
@@ -242,17 +246,19 @@ func (jp *jobProvider) resolvePathsToAbs(paths []string, currentDir string) []st
 	return paths
 }
 
-func (jp *jobProvider) start() {
+func (jp *jobProvider) start() error {
 	jp.logger.Infof("starting job provider persistence mode=%s", jp.config.PersistenceMode)
 	if jp.config.OffsetsOp_ == offsetsOpContinue {
 		offsets, err := jp.offsetDB.load()
 		if err != nil {
-			logger.Panicf("can't load offsets: %s", err.Error())
+			return fmt.Errorf("can't load offsets: %w", err)
 		}
 		jp.loadedOffsets = offsets
 	}
 
-	jp.watcher.start()
+	if err := jp.watcher.start(); err != nil {
+		return fmt.Errorf("can't start watcher: %w", err)
+	}
 
 	if jp.config.PersistenceMode_ == persistenceModeAsync {
 		go jp.saveOffsetsCyclic(jp.config.AsyncInterval_)
@@ -262,6 +268,8 @@ func (jp *jobProvider) start() {
 
 	go jp.reportStats()
 	go jp.maintenance()
+
+	return nil
 }
 
 func (jp *jobProvider) stop() {
@@ -298,7 +306,8 @@ func (jp *jobProvider) commit(event *pipeline.Event) {
 	value, has := job.offsets.Get(streamName)
 	if value >= event.Offset {
 		defer job.mu.Unlock()
-		jp.logger.Panicf("offset corruption: committing=%d, current=%d, event id=%d, source=%d:%s", event.Offset, value, event.SeqID, event.SourceID, event.SourceName)
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("offset corruption: committing=%d, current=%d, event id=%d, source=%d:%s", event.Offset, value, event.SeqID, event.SourceID, event.SourceName))
+		return
 	}
 
 	if value == 0 && event.Offset >= 16*1024*1024 {
@@ -467,10 +476,11 @@ func (jp *jobProvider) addJob(file *os.File, stat os.FileInfo, filename string, 
 	jp.numberOfCurrentJobsMetric.Set(float64(jobsLen))
 
 	if jobsLen > jp.config.MaxFiles {
-		jp.logger.Fatalf(
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf(
 			"limit max_files=%d is reached for input plugin, consider increase this parameter",
 			jp.config.MaxFiles,
-		)
+		))
+		return
 	}
 	jp.jobsLog = append(jp.jobsLog, filename)
 	jp.jobsDone.Add(1)
@@ -519,7 +529,8 @@ func (jp *jobProvider) initJobOffset(operation offsetsOp, job *Job) {
 	case offsetsOpContinue:
 		offsets, has := jp.loadedOffsets[job.sourceID]
 		if has && len(offsets.streams) == 0 {
-			jp.logger.Panicf("can't instantiate job, no streams in source %d:%q", job.sourceID, job.filename)
+			jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("can't instantiate job, no streams in source %d:%q", job.sourceID, job.filename))
+			return
 		}
 		if !has {
 			job.seek(0, io.SeekStart, "job initialization")
@@ -536,7 +547,8 @@ func (jp *jobProvider) initJobOffset(operation offsetsOp, job *Job) {
 		}
 		job.seek(minOffset, io.SeekStart, "job initialization")
 	default:
-		jp.logger.Panicf("unknown offsets op: %d", jp.config.OffsetsOp_)
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("unknown offsets op: %d", jp.config.OffsetsOp_))
+		return
 	}
 }
 
@@ -570,7 +582,7 @@ func (jp *jobProvider) tryResumeJobAndUnlock(job *Job, filename string) {
 	job.isDone = false
 
 	if jp.jobsDone.Add(-1) < 0 {
-		jp.logger.Panicf("done jobs counter is less than zero")
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("done jobs counter is less than zero"))
 	}
 
 	job.mu.Unlock()
@@ -584,7 +596,7 @@ func (jp *jobProvider) continueJob(job *Job) {
 func (jp *jobProvider) doneJob(job *Job) {
 	job.mu.Lock()
 	if job.isDone {
-		jp.logger.Panicf("job is already done")
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("job is already done"))
 	}
 	job.isDone = true
 	job.isVirgin = false
@@ -596,7 +608,7 @@ func (jp *jobProvider) doneJob(job *Job) {
 	jp.numberOfCurrentJobsMetric.Set(float64(jobsLen))
 
 	if v > jobsLen {
-		jp.logger.Panicf("done jobs counter is more than job count")
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("done jobs counter is more than job count"))
 	}
 	jp.jobsMu.Unlock()
 
@@ -772,8 +784,9 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 	// for that reason just close it and immediately try to open
 	err = file.Close()
 	if err != nil {
-		jp.logger.Fatalf("can't close a file %s: %s", filename, err.Error())
-		panic("")
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("can't close a file %s: %s", filename, err.Error()))
+		job.mu.Unlock()
+		return maintenanceResultError
 	}
 
 	// todo: here we may have symlink opened, so handle it
@@ -787,7 +800,9 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 
 	stat, err = file.Stat()
 	if err != nil {
-		jp.logger.Panicf("can't stat a file %s: %s", filename, err.Error())
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("can't stat a file %s: %s", filename, err.Error()))
+		job.mu.Unlock()
+		return maintenanceResultError
 	}
 
 	// it isn't a file that was in the job, don't process it
@@ -825,7 +840,8 @@ func (jp *jobProvider) maintenanceJob(job *Job) int {
 // deleteJob job should be already locked and it'll be unlocked
 func (jp *jobProvider) deleteJobAndUnlock(job *Job) {
 	if !job.isDone {
-		jp.logger.Panicf("can't delete job, it isn't done: %d:%s", job.sourceID, job.filename)
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("can't delete job, it isn't done: %d:%s", job.sourceID, job.filename))
+		return
 	}
 	sourceID := job.sourceID
 	filename := job.filename
@@ -838,7 +854,7 @@ func (jp *jobProvider) deleteJobAndUnlock(job *Job) {
 
 	jp.logger.Infof("job %d:%s deleted", job.sourceID, filename)
 	if c < 0 {
-		jp.logger.Panicf("done jobs counter less than zero")
+		jp.criticalErrorHandler.OnCriticalError(fmt.Errorf("done jobs counter less than zero"))
 	}
 }
 

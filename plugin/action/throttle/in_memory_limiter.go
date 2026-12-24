@@ -1,12 +1,12 @@
 package throttle
 
 import (
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 )
 
@@ -23,6 +23,8 @@ type inMemoryLimiter struct {
 	// metrics
 	metricLabelsBuf   []string
 	limitDistrMetrics *limitDistributionMetrics
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 }
 
 // newInMemoryLimiter returns limiter instance.
@@ -49,6 +51,11 @@ func newInMemoryLimiter(
 
 		metricLabelsBuf:   make([]string, 0, len(limitDistrMetrics.CustomLabels)+1),
 		limitDistrMetrics: limitDistrMetrics,
+
+		criticalErrorHandler: cfg.criticalErrorHandler,
+	}
+	if l.criticalErrorHandler == nil {
+		l.criticalErrorHandler = pipeline.NoopCriticalErrorHandler
 	}
 
 	// need a copy due to possible runtime changes (sync with redis)
@@ -88,7 +95,8 @@ func (l *inMemoryLimiter) isAllowed(event *pipeline.Event, ts time.Time) bool {
 	case limitKindSize:
 		l.buckets.add(index, distrIdx, int64(event.Size))
 	default:
-		logger.Fatalf("unknown type of the inMemoryLimiter: %q", l.limit.kind)
+		l.criticalErrorHandler.OnCriticalError(fmt.Errorf("unknown type of the inMemoryLimiter: %q", l.limit.kind))
+		return false
 	}
 
 	isAllowed := l.buckets.get(index, distrIdx) <= limit

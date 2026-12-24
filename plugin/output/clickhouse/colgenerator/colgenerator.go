@@ -43,17 +43,17 @@ func main() {
 
 	buf := new(bytes.Buffer)
 	if err := columnTemplate.Execute(buf, TemplateData{Types: types}); err != nil {
-		logger.Panic(err)
+		fatal(err)
 	}
 	result, err := format.Source(buf.Bytes())
 	if err != nil {
 		_, _ = fmt.Fprint(os.Stderr, buf.String())
-		logger.Panic(err)
+		fatal(err)
 	}
 
 	f, err := os.Create(outputFileName)
 	if err != nil {
-		logger.Panic(err)
+		fatal(err)
 	}
 	defer func(f *os.File) {
 		_ = f.Close()
@@ -61,10 +61,15 @@ func main() {
 
 	_, err = f.Write(result)
 	if err != nil {
-		logger.Panic(err)
+		fatal(err)
 	}
 
 	logger.Info("done")
+}
+
+func fatal(err error) {
+	_, _ = fmt.Fprintf(os.Stderr, "colgenerator: %v\n", err)
+	os.Exit(1)
 }
 
 func clickhouseTypes() []Type {

@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -37,6 +38,8 @@ type Plugin struct {
 
 	logger     *zap.Logger
 	controller pipeline.OutputPluginController
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	batcher      *pipeline.RetriableBatcher
 	avgEventSize int
@@ -239,31 +242,34 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger.Desugar()
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
 	p.config = config.(*Config)
 	p.registerMetrics(params.MetricCtl)
 	p.mu = &sync.Mutex{}
 
 	if p.config.ReconnectInterval_ < 1 {
-		p.logger.Fatal("'reconnect_interval' can't be <1")
+		return fmt.Errorf("'reconnect_interval' can't be <1")
 	}
 	if p.config.BanPeriod_ < 0 {
-		p.logger.Fatal("'ban_period' cant't be <0")
+		return fmt.Errorf("'ban_period' can't be <0")
 	}
 
 	var err error
 	p.encoder, err = encoder.NewEncoder(p.config.Encoding)
 	if err != nil {
-		p.logger.Fatal("can't create encoder", zap.Error(err))
+		return fmt.Errorf("can't create encoder: %w", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 
-	p.prepareClient(ctx)
+	if err := p.prepareClient(ctx); err != nil {
+		return err
+	}
 
 	p.logger.Info("starting batcher", zap.Duration("timeout", p.config.BatchFlushTimeout_))
 
@@ -313,6 +319,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	)
 
 	p.batcher.Start(ctx)
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -333,7 +341,7 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	p.bannedEndpointsMetric.Set(0)
 }
 
-func (p *Plugin) prepareClient(ctx context.Context) {
+func (p *Plugin) prepareClient(ctx context.Context) error {
 	config := &xhttp.ClientConfig{
 		Endpoints:         p.prepareEndpoints(),
 		ConnectionTimeout: p.config.ConnectionTimeout_ * 2,
@@ -360,8 +368,9 @@ func (p *Plugin) prepareClient(ctx context.Context) {
 	var err error
 	p.client, err = xhttp.NewClient(ctx, config)
 	if err != nil {
-		p.logger.Fatal("can't create http client", zap.Error(err))
+		return fmt.Errorf("can't create http client: %w", err)
 	}
+	return nil
 }
 
 func (p *Plugin) prepareEndpoints() []string {
@@ -421,7 +430,10 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) err
 			const errMsg = "can't send to the http endpoint, non-retryable error occurred"
 			fields := []zap.Field{zap.Int("status_code", statusCode), zap.Error(err)}
 			if p.config.Strict {
-				p.logger.Fatal(errMsg, fields...)
+				// The pipeline is stopping: the batcher will skip committing this
+				// batch, so the failed events are re-read on restart (at-least-once).
+				p.criticalErrorHandler.OnCriticalError(fmt.Errorf("%s: %v", errMsg, err))
+				return nil
 			}
 			p.logger.Error(errMsg, fields...)
 			return nil

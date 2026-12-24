@@ -1,6 +1,8 @@
 package parse_es
 
 import (
+	"fmt"
+
 	"github.com/ozontech/file.d/fd"
 	"github.com/ozontech/file.d/pipeline"
 	"go.uber.org/zap"
@@ -16,6 +18,8 @@ type Plugin struct {
 	passNext    bool
 	discardNext bool
 	isStrict    bool
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 }
 
 type Config struct{}
@@ -31,9 +35,12 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(_ pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(_ pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.logger = params.Logger
 	p.isStrict = params.PipelineSettings.IsStrict
+	p.criticalErrorHandler = params.CriticalErrorHandler
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -48,7 +55,8 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	root := event.Root
 
 	if p.passNext && p.discardNext {
-		p.logger.Panicf("wrong state")
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("wrong state"))
+		return pipeline.ActionDiscard
 	}
 
 	if p.passNext {

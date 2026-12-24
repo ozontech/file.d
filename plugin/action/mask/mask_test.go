@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 )
 
 const (
@@ -401,15 +400,8 @@ func TestGroupNumbers(t *testing.T) {
 			t.Parallel()
 
 			if s.isFatal {
-				assert.PanicsWithValue(t,
-					s.fatalMsg,
-					func() {
-						compileMask(
-							s.input,
-							zap.NewNop().WithOptions(zap.WithFatalHook(zapcore.WriteThenPanic)),
-						)
-					},
-					s.comment)
+				err := compileMask(s.input, zap.NewNop())
+				assert.ErrorContains(t, err, s.fatalMsg, s.comment)
 			} else {
 				res := &Mask{
 					Re:     s.input.Re,
@@ -418,7 +410,7 @@ func TestGroupNumbers(t *testing.T) {
 					CutValues:   s.input.CutValues,
 					ReplaceWord: s.input.ReplaceWord,
 				}
-				compileMask(res, zap.NewNop())
+				assert.NoError(t, compileMask(res, zap.NewNop()), s.comment)
 				assert.NotNil(t, res.Re_, s.comment)
 				assert.Equal(t, res.Re, s.expect.Re, s.comment)
 				assert.Equal(t, res.Groups, s.expect.Groups, s.comment)

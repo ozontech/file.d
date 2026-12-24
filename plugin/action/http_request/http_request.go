@@ -89,27 +89,27 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 
 	if err := validateRetryConfig(p.config); err != nil {
-		p.logger.Fatal("invalid config", zap.Error(err))
+		return fmt.Errorf("failed to validate retry config: %w", err)
 	}
 
 	if err := validateSuccessCodes(p.config.SuccessCodes); err != nil {
-		p.logger.Fatal("invalid config", zap.Error(err))
+		return fmt.Errorf("failed to validate success codes: %w", err)
 	}
 
 	_, isTLS, err := getAddrFromURL(p.config.Address)
 	if err != nil {
-		p.logger.Fatal("invalid address", zap.String("address", p.config.Address), zap.Error(err))
+		return fmt.Errorf("failed to get add from url, add=%s, err: %w", p.config.Address, err)
 	}
 
 	tlsConfig := &p.config.TLS
 
 	if err := validateTLSConfig(tlsConfig); err != nil {
-		p.logger.Fatal("invalid TLS config", zap.Error(err))
+		return fmt.Errorf("failed to validate tls config: %w", err)
 	}
 
 	var tlsClientConfig *tls.Config
@@ -117,12 +117,12 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		tlsBuilder := xtls.NewConfigBuilder()
 		if tlsConfig.CACert != "" {
 			if err := tlsBuilder.AppendCARoot(tlsConfig.CACert); err != nil {
-				p.logger.Fatal("can't append CA root", zap.Error(err))
+				return fmt.Errorf("failed to append ca root: %w", err)
 			}
 		}
 		if tlsConfig.ClientCert != "" && tlsConfig.ClientKey != "" {
 			if err := tlsBuilder.AppendX509KeyPair(tlsConfig.ClientCert, tlsConfig.ClientKey); err != nil {
-				p.logger.Fatal("can't append X509 key pair", zap.Error(err))
+				return fmt.Errorf("failed to append x509 key pair: %w", err)
 			}
 		}
 		tlsBuilder.SetSkipVerify(tlsConfig.Insecure)
@@ -130,10 +130,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	}
 
 	if err := validateForceHTTP2(p.config.ForceHTTP2, isTLS); err != nil {
-		p.logger.Fatal("invalid config",
-			zap.String("address", p.config.Address),
-			zap.Error(err),
-		)
+		return fmt.Errorf("failed to validate force http2, add=%s, err: %w", p.config.Address, err)
 	}
 
 	p.client = newHTTPClient(p.config.ForceHTTP2, tlsClientConfig)
@@ -147,25 +144,21 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	p.paramFields = make(map[string][]string, len(p.config.Params))
 	for name, fieldSelector := range p.config.Params {
 		if fieldSelector == "" {
-			p.logger.Fatal("param field selector must not be empty", zap.String("param", name))
+			return fmt.Errorf("param field selector (%s) must not be empty", name)
 		}
 		p.paramFields[name] = cfg.ParseFieldSelector(fieldSelector)
 	}
 
 	p.addressTmpl, err = newAddressTemplate(p.config.Address)
 	if err != nil {
-		p.logger.Fatal("invalid address template",
-			zap.String("address", p.config.Address),
-			zap.Error(err),
-		)
+		return fmt.Errorf("invalid address template, address=%s, err: %w", p.config.Address, err)
 	}
 	p.requiredParams = getRequiredParams(p.addressTmpl)
 	if err := validateRequiredParams(p.requiredParams, p.paramFields); err != nil {
-		p.logger.Fatal("invalid params",
-			zap.String("address", p.config.Address),
-			zap.Error(err),
-		)
+		return fmt.Errorf("failed to validate required params, address=%s, err: %w", p.config.Address, err)
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

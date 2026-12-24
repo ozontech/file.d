@@ -68,6 +68,7 @@ type ActionPluginController interface {
 type OutputPluginController interface {
 	Commit(event *Event) // notify input plugin that event is successfully processed and save offsets
 	Error(err string)
+	ShouldStop() bool // tells the batcher to skip committing when the pipeline is stopping
 }
 
 type (
@@ -100,6 +101,8 @@ type Pipeline struct {
 	disableStreams bool
 	singleProc     bool
 	shouldStop     atomic.Bool
+
+	criticalErrorHandler CriticalErrorHandler
 
 	input      InputPlugin
 	inputInfo  *InputPluginInfo
@@ -183,7 +186,7 @@ const (
 )
 
 // New creates new pipeline. Consider using `SetupHTTPHandlers` next.
-func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap.Logger) *Pipeline {
+func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap.Logger) (*Pipeline, error) {
 	metricCtl := metric.NewCtl("pipeline_"+name, registry, settings.Metric.HoldDuration, settings.Metric.MaxLabelValueLength)
 
 	var eventPool pool
@@ -193,7 +196,7 @@ func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap
 	case PoolTypeLowMem, "":
 		eventPool = newLowMemoryEventPool(settings.Capacity)
 	default:
-		logger.Fatal("unknown pool type", zap.String("pool", string(settings.Pool)))
+		return nil, fmt.Errorf("unknown pool type: %s", settings.Pool)
 	}
 
 	pipeline := &Pipeline{
@@ -232,21 +235,41 @@ func New(name string, settings *Settings, registry *prometheus.Registry, lg *zap
 		initDecoderOnce: &sync.Once{},
 	}
 
+	pipeline.actionParams.CriticalErrorHandler = pipeline
+
 	pipeline.registerMetrics()
 	pipeline.setDefaultMetrics()
 
 	pipeline.decoderType = decoder.TypeFromString(settings.Decoder)
 	if pipeline.decoderType == decoder.NO {
-		pipeline.logger.Fatal("unknown decoder", zap.String("decoder", settings.Decoder))
+		return nil, fmt.Errorf("unknown decoder: %s", settings.Decoder)
 	}
 
 	var err error
 	pipeline.decoder, err = decoder.New(pipeline.decoderType, pipeline.settings.DecoderParams)
 	if err != nil {
-		pipeline.logger.Fatal("can't create decoder", zap.String("decoder", settings.Decoder), zap.Error(err))
+		return nil, fmt.Errorf("failed to create decoder: %w", err)
 	}
 
-	return pipeline
+	return pipeline, nil
+}
+
+func (p *Pipeline) SetCriticalErrorHandler(h CriticalErrorHandler) {
+	p.criticalErrorHandler = h
+}
+
+// OnCriticalError implements CriticalErrorHandler.
+// It stalls the pipeline and forwards the error to the upper-level handler
+// (FileD), which triggers a graceful shutdown of the whole process.
+func (p *Pipeline) OnCriticalError(err error) {
+	p.logger.Error("critical error occurred, stalling pipeline", zap.Error(err))
+
+	p.shouldStop.Store(true)
+	p.streamer.stop()
+
+	if p.criticalErrorHandler != nil {
+		p.criticalErrorHandler.OnCriticalError(err)
+	}
 }
 
 func (p *Pipeline) IncReadOps() {
@@ -285,12 +308,12 @@ func (p *Pipeline) setDefaultMetrics() {
 // URL `/pipelines/<pipeline_name>/<plugin_index_in_config>/<plugin_endpoint>`.
 // Input plugin has the index of zero, output plugin has the last index.
 // Actions also have the standard endpoints `/info` and `/sample`.
-func (p *Pipeline) SetupHTTPHandlers(mux *http.ServeMux) {
+func (p *Pipeline) SetupHTTPHandlers(mux *http.ServeMux) error {
 	if p.input == nil {
-		p.logger.Panic("input isn't set")
+		return fmt.Errorf("input is not set")
 	}
 	if p.router.output == nil {
-		p.logger.Panic("output isn't set")
+		return fmt.Errorf("output is not set")
 	}
 
 	prefix := "/pipelines/" + p.Name
@@ -312,17 +335,26 @@ func (p *Pipeline) SetupHTTPHandlers(mux *http.ServeMux) {
 	for hName, handler := range p.router.outputInfo.PluginStaticInfo.Endpoints {
 		mux.HandleFunc(fmt.Sprintf("%s/%d/%s", prefix, len(p.actionInfos)+1, hName), handler)
 	}
+
+	return nil
 }
 
-func (p *Pipeline) Start() {
+func (p *Pipeline) Start() error {
 	if p.input == nil {
-		p.logger.Panic("input isn't set")
+		return fmt.Errorf("input is not set") // todo: enrich log
 	}
+
 	if p.router.output == nil {
-		p.logger.Panic("output isn't set")
+		return fmt.Errorf("output is not set") // todo: enrich log
 	}
 
 	p.initProcs()
+
+	defer func() {
+		if !p.started {
+			p.Stop()
+		}
+	}()
 
 	outputParams := &OutputPluginParams{
 		PluginDefaultParams: p.actionParams,
@@ -331,11 +363,15 @@ func (p *Pipeline) Start() {
 	}
 	p.logger.Info("starting output plugin", zap.String("name", p.router.outputInfo.Type))
 
-	p.router.Start(outputParams)
+	if err := p.router.Start(outputParams); err != nil {
+		return fmt.Errorf("failed to start router: %w", err)
+	}
 
 	p.logger.Info("stating processors", zap.Int("count", len(p.Procs)))
 	for _, processor := range p.Procs {
-		processor.start(p.actionParams, p.logger.Sugar())
+		if err := processor.start(p.actionParams, p.logger.Sugar()); err != nil {
+			return fmt.Errorf("failed to start processor: %w", err)
+		}
 	}
 
 	p.logger.Info("starting input plugin", zap.String("name", p.inputInfo.Type))
@@ -345,7 +381,9 @@ func (p *Pipeline) Start() {
 		Logger:              p.logger.Sugar().Named("input").Named(p.inputInfo.Type),
 	}
 
-	p.input.Start(p.inputInfo.Config, inputParams)
+	if err := p.input.Start(p.inputInfo.Config, inputParams); err != nil {
+		return fmt.Errorf("failed to start input plugin %q: %w", p.inputInfo.Type, err)
+	}
 
 	p.streamer.start()
 
@@ -355,6 +393,8 @@ func (p *Pipeline) Start() {
 		go p.growProcs()
 	}
 	p.started = true
+
+	return nil
 }
 
 func (p *Pipeline) Stop() {
@@ -401,6 +441,10 @@ func (p *Pipeline) GetOutput() OutputPlugin {
 
 // In decodes message and passes it to event stream.
 func (p *Pipeline) In(sourceID SourceID, sourceName string, offsets Offsets, bytes []byte, isNewSource bool, meta metadata.MetaData) (seqID uint64) {
+	if p.shouldStop.Load() {
+		return EventSeqIDError
+	}
+
 	var (
 		ok              bool
 		cutoff          bool
@@ -651,6 +695,13 @@ func (p *Pipeline) Error(err string) {
 	}
 }
 
+// ShouldStop reports whether the pipeline is stopping. The batcher uses it to
+// avoid committing batches after a critical error has already triggered a stop,
+// so that undelivered events are re-read on restart (at-least-once).
+func (p *Pipeline) ShouldStop() bool {
+	return p.shouldStop.Load()
+}
+
 func (p *Pipeline) finalize(event *Event, notifyInput bool, backEvent bool) {
 	if event.IsTimeoutKind() || event.IsChildKind() {
 		return
@@ -829,7 +880,10 @@ func (p *Pipeline) expandProcs() {
 	for x := 1; x <= int(to-from); x++ {
 		proc := p.newProc(p.Procs[from-1].id + x)
 		p.Procs = append(p.Procs, proc)
-		proc.start(p.actionParams, p.logger.Sugar())
+		if err := proc.start(p.actionParams, p.logger.Sugar()); err != nil {
+			p.OnCriticalError(fmt.Errorf("failed to start processor #%d: %w", proc.id, err))
+			return
+		}
 	}
 
 	p.procCount.Swap(to)

@@ -3,6 +3,7 @@
 package journalctl
 
 import (
+	"fmt"
 	"strings"
 	"sync/atomic"
 
@@ -79,7 +80,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.params = params
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
@@ -93,16 +94,19 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	p.offInfo.Store(offInfo)
 
 	readConfig := &journalReaderConfig{
-		output:   p,
-		cursor:   offInfo.Cursor,
-		maxLines: p.config.MaxLines,
-		logger:   p.logger,
+		output:               p,
+		cursor:               offInfo.Cursor,
+		maxLines:             p.config.MaxLines,
+		logger:               p.logger,
+		criticalErrorHandler: params.CriticalErrorHandler,
 	}
 	p.reader = newJournalReader(readConfig, p.readerErrorsMetric)
 	p.reader.args = append(p.reader.args, p.config.JournalArgs...)
 	if err := p.reader.start(); err != nil {
-		p.logger.Fatal("failure during start", zap.Error(err))
+		return fmt.Errorf("failure during start: %w", err)
 	}
+
+	return nil
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {

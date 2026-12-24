@@ -122,10 +122,11 @@ type ObjectStoreClient interface {
 }
 
 type compressor interface {
-	compress(archiveName, fileName string)
+	compress(archiveName, fileName string) error
 	getObjectOptions() minio.PutObjectOptions
 	getExtension() string
 	getName(fileName string) string
+	setCriticalErrorHandler(pipeline.CriticalErrorHandler)
 }
 
 type Plugin struct {
@@ -134,6 +135,8 @@ type Plugin struct {
 	config        *Config
 	params        *pipeline.OutputPluginParams
 	fileExtension string
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	// defaultClient separated from others to avoid locks with dynamic buckets.
 	defaultClient ObjectStoreClient
@@ -283,10 +286,10 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.rnd = *rand.New(rand.NewSource(time.Now().UnixNano()))
 	p.registerMetrics(params.MetricCtl)
-	p.StartWithMinio(config, params, p.minioClientsFactory)
+	return p.StartWithMinio(config, params, p.minioClientsFactory)
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
@@ -294,11 +297,12 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	p.uploadFileMetric = ctl.RegisterCounterVec("output_s3_upload_file_total", "Total files upload", "bucket_name")
 }
 
-func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.OutputPluginParams, factory objStoreFactory) {
+func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.OutputPluginParams, factory objStoreFactory) error {
 	p.controller = params.Controller
 	p.logger = params.Logger
 	p.config = config.(*Config)
 	p.params = params
+	p.criticalErrorHandler = params.CriticalErrorHandler
 
 	// outPlugCount is defaultBucket + multi_buckets count, use to set maps size.
 	outPlugCount := len(p.config.MultiBuckets) + 1
@@ -307,20 +311,21 @@ func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.Outp
 	// set up compression.
 	newCompressor, ok := compressors[p.config.CompressionType]
 	if !ok {
-		p.logger.Fatalf("compression type: %s is not supported", p.config.CompressionType)
+		return fmt.Errorf("compression type: %s is not supported", p.config.CompressionType)
 	}
 	p.compressor = newCompressor(p.logger)
+	p.compressor.setCriticalErrorHandler(p.criticalErrorHandler)
 
 	// dir for all bucket files.
 	targetDirs, err := p.getStaticDirs(outPlugCount)
 	if err != nil {
-		p.logger.Fatal(err)
+		return fmt.Errorf("can't get static dirs: %w", err)
 	}
 
 	// initialize minio clients.
 	defaultClient, clients, err := factory(p.config)
 	if err != nil {
-		p.logger.Panicf("could not create minio client, error: %s", err.Error())
+		return fmt.Errorf("could not create minio client: %w", err)
 	}
 	p.defaultClient = defaultClient
 	p.clients = clients
@@ -333,6 +338,10 @@ func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.Outp
 	p.uploadCh = make(chan fileDTO, p.config.FileConfig.WorkersCount_*4)
 	p.compressCh = make(chan fileDTO, p.config.FileConfig.WorkersCount_)
 
+	if err := p.startPlugins(params, outPlugCount, targetDirs, fileNames); err != nil {
+		return fmt.Errorf("can't start plugin: %w", err)
+	}
+
 	for i := 0; i < p.config.FileConfig.WorkersCount_; i++ {
 		go p.uploadWork(pipeline.GetBackoff(
 			p.config.Retention_,
@@ -341,13 +350,13 @@ func (p *Plugin) StartWithMinio(config pipeline.AnyConfig, params *pipeline.Outp
 		))
 		go p.compressWork()
 	}
-	err = p.startPlugins(params, outPlugCount, targetDirs, fileNames)
-	if err != nil {
-		p.logger.Fatal("can't start plugin", zap.Error(err))
-	}
 
-	p.uploadExistingFiles(targetDirs, dynamicDirs, fileNames)
+	if err := p.uploadExistingFiles(targetDirs, dynamicDirs, fileNames); err != nil {
+		return err
+	}
 	p.logger.Info("old files uploaded")
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -458,7 +467,10 @@ func (p *Plugin) tryRunNewPlugin(bucketName string) (isCreated bool) {
 
 	localBucketConfig := p.config.FileConfig
 	localBucketConfig.TargetFile = fmt.Sprintf("%s%s%s", bucketDir, bucketName, p.fileExtension)
-	outPlugin.Start(&localBucketConfig, p.params)
+	if err := outPlugin.Start(&localBucketConfig, p.params); err != nil {
+		p.logger.Errorf("can't start plugin for dynamic bucket %s: %s", bucketName, err.Error())
+		return false
+	}
 
 	p.outPlugins.Add(bucketName, outPlugin)
 	p.limiter.Increment()
@@ -467,7 +479,7 @@ func (p *Plugin) tryRunNewPlugin(bucketName string) (isCreated bool) {
 }
 
 // uploadExistingFiles gets files from dirs, sorts it, compresses it if it's need, and then upload to s3.
-func (p *Plugin) uploadExistingFiles(targetDirs, dynamicDirs, fileNames map[string]string) {
+func (p *Plugin) uploadExistingFiles(targetDirs, dynamicDirs, fileNames map[string]string) error {
 	allDirs := make(map[string]string, len(dynamicDirs)+len(targetDirs))
 	for k, v := range dynamicDirs {
 		allDirs[k] = v
@@ -480,48 +492,57 @@ func (p *Plugin) uploadExistingFiles(targetDirs, dynamicDirs, fileNames map[stri
 		pattern := fmt.Sprintf("%s*%s", dir, p.compressor.getExtension())
 		compressedFiles, err := filepath.Glob(pattern)
 		if err != nil {
-			p.logger.Panicf("could not read dir: %s", dir)
+			return fmt.Errorf("could not read dir %s: %w", dir, err)
 		}
 		// sort compressed files by creation time.
-		sort.Slice(compressedFiles, p.getSortFunc(compressedFiles))
+		if err := p.sortByModTime(compressedFiles); err != nil {
+			return err
+		}
 		// upload archive.
 		for _, z := range compressedFiles {
 			p.logger.Infof("uploaded file: %s, bucket: %s", z, bucketName)
 			p.uploadCh <- fileDTO{fileName: z, bucketName: bucketName}
 		}
 		// compress all files that we have in the dir
-		p.compressFilesInDir(bucketName, targetDirs, fileNames)
+		if err := p.compressFilesInDir(bucketName, targetDirs, fileNames); err != nil {
+			return err
+		}
 	}
 	p.logger.Info("exited files uploaded")
+	return nil
 }
 
 // compressFilesInDir compresses all files in dir
-func (p *Plugin) compressFilesInDir(bucketName string, targetDirs, fileNames map[string]string) {
+func (p *Plugin) compressFilesInDir(bucketName string, targetDirs, fileNames map[string]string) error {
 	pattern := fmt.Sprintf("%s/%s%s*%s*%s", targetDirs[bucketName], fileNames[bucketName], fileNameSeparator, fileNameSeparator, p.fileExtension)
 	files, err := filepath.Glob(pattern)
 	if err != nil {
-		p.logger.Panicf("could not read dir: %s", targetDirs[bucketName])
+		return fmt.Errorf("could not read dir %s: %w", targetDirs[bucketName], err)
 	}
 	// sort files by creation time.
-	sort.Slice(files, p.getSortFunc(files))
+	if err := p.sortByModTime(files); err != nil {
+		return err
+	}
 	for _, f := range files {
 		p.compressCh <- fileDTO{fileName: f, bucketName: bucketName}
 	}
+	return nil
 }
 
-// getSortFunc return func that sorts files by mod time
-func (p *Plugin) getSortFunc(files []string) func(i, j int) bool {
-	return func(i, j int) bool {
-		InfoI, err := os.Stat(files[i])
+// sortByModTime sorts files by modification time.
+func (p *Plugin) sortByModTime(files []string) error {
+	modTimes := make(map[string]time.Time, len(files))
+	for _, f := range files {
+		info, err := os.Stat(f)
 		if err != nil {
-			p.logger.Panicf("could not get info about file: %s, error: %s", files[i], err.Error())
+			return fmt.Errorf("could not get info about file %s: %w", f, err)
 		}
-		InfoJ, err := os.Stat(files[j])
-		if err != nil {
-			p.logger.Panicf("could not get info about file: %s, error: %s", files[j], err.Error())
-		}
-		return InfoI.ModTime().Before(InfoJ.ModTime())
+		modTimes[f] = info.ModTime()
 	}
+	sort.Slice(files, func(i, j int) bool {
+		return modTimes[files[i]].Before(modTimes[files[j]])
+	})
+	return nil
 }
 
 func (p *Plugin) addFileJobWithBucket(bucketName string) func(filename string) {
@@ -542,7 +563,8 @@ func (p *Plugin) uploadWork(workerBackoff backoff.BackOff) {
 				// delete archive after uploading
 				err = os.Remove(compressed.fileName)
 				if err != nil && !os.IsNotExist(err) {
-					p.logger.Panicf("could not delete file: %s, err: %s", compressed, err.Error())
+					p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not delete file: %s, err: %s", compressed, err.Error()))
+					return nil
 				}
 				return nil
 			}
@@ -571,10 +593,16 @@ func (p *Plugin) compressWork() {
 		p.logger.Infof("compress fileName=%s, bucketName=%s", dto.fileName, dto.bucketName)
 
 		compressedName := p.compressor.getName(dto.fileName)
-		p.compressor.compress(compressedName, dto.fileName)
+		if err := p.compressor.compress(compressedName, dto.fileName); err != nil {
+			// Compression failed and a critical error was already reported.
+			// Keep the source file on disk so the events are not lost: on
+			// restart the file is compressed and uploaded again (at-least-once).
+			continue
+		}
 		// delete old file
 		if err := os.Remove(dto.fileName); err != nil && !os.IsNotExist(err) {
-			p.logger.Panicf("could not delete file: %s, error: %s", dto, err.Error())
+			p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not delete file: %s, error: %s", dto, err.Error()))
+			continue
 		}
 		dto.fileName = compressedName
 		p.uploadCh <- fileDTO{fileName: dto.fileName, bucketName: dto.bucketName}

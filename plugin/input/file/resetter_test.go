@@ -4,6 +4,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/ozontech/file.d/pipeline"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -74,7 +75,7 @@ func Test_deleteOneOffsetByField(t *testing.T) {
 			}()
 			o := newOffsetDB(fname, "")
 
-			deleteOneOffsetByField(o, tt.fieldName, tt.fieldVal)
+			deleteOneOffsetByField(o, tt.fieldName, tt.fieldVal, pipeline.NoopCriticalErrorHandler)
 
 			require.FileExists(t, fname)
 			got, err := os.ReadFile(fname)

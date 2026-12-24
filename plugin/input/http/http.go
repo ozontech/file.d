@@ -93,8 +93,9 @@ type Plugin struct {
 	nameByBearerToken map[string]string
 	logger            *zap.Logger
 
-	params     *pipeline.InputPluginParams
-	controller pipeline.InputPluginController
+	params               *pipeline.InputPluginParams
+	controller           pipeline.InputPluginController
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	sourceIDs []pipeline.SourceID
 	sourceSeq pipeline.SourceID
@@ -274,10 +275,11 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.config = config.(*Config)
 	p.params = params
 	p.logger = params.Logger.Desugar()
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.registerMetrics(params.MetricCtl)
 	p.metaTemplater = metadata.NewMetaTemplater(
 		p.config.Meta,
@@ -293,7 +295,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	}
 
 	if err := p.config.CORS.prepareAllowedOrigins(); err != nil {
-		p.logger.Fatal("failed to prepare allowed origins", zap.Error(err))
+		return fmt.Errorf("failed to prepare allowed origins: %w", err)
 	}
 
 	p.controller = params.Controller
@@ -309,6 +311,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	if p.config.Address != "off" {
 		go p.listenHTTP()
 	}
+
+	return nil
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
@@ -341,7 +345,7 @@ func (p *Plugin) listenHTTP() {
 	}
 
 	if err != nil && err != http.ErrServerClosed {
-		p.logger.Fatal("input plugin http listening error", zap.String("addr", p.config.Address), zap.Error(err))
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("input plugin http listening error addr=%s: %w", p.config.Address, err))
 	}
 
 	close(p.stopChan)
@@ -583,9 +587,14 @@ func (p *Plugin) processChunk(sourceID pipeline.SourceID, readBuff []byte, event
 }
 
 func (p *Plugin) Stop() {
+	if p.server == nil {
+		return
+	}
+
 	err := p.server.Shutdown(context.Background())
 	if err != nil {
-		p.logger.Fatal("failed to shutdown http input plugin server", zap.Error(err))
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("failed to shutdown http input plugin server: %w", err))
+		return
 	}
 
 	if p.config.Address != "off" {

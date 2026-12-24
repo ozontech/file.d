@@ -1,6 +1,8 @@
 package modify
 
 import (
+	"fmt"
+
 	"github.com/ozontech/file.d/cfg"
 	"github.com/ozontech/file.d/cfg/substitution"
 	"github.com/ozontech/file.d/fd"
@@ -58,6 +60,8 @@ type Plugin struct {
 	skipEmpty bool
 	buf       []byte
 	fieldBuf  []byte
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 }
 
 type Config map[string]string
@@ -73,10 +77,11 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	p.fieldOps = make([]fieldOp, 0, len(*p.config))
 	p.logger = params.Logger.Desugar()
+	p.criticalErrorHandler = params.CriticalErrorHandler
 
 	filtersBuf := make([]byte, 0, filterBufInitSize)
 	for key, value := range *p.config {
@@ -87,9 +92,9 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 
 		// if there are field filters in substitutions, they will have single buffer for all
 		// substitution ops in this plugin
-		ops, err := substitution.ParseSubstitution(value, filtersBuf, p.logger)
+		ops, err := substitution.ParseSubstitution(value, filtersBuf)
 		if err != nil {
-			p.logger.Fatal("can't parse substitution", zap.Error(err))
+			return fmt.Errorf("can't parse substitution: %w", err)
 		}
 
 		if len(ops) == 0 {
@@ -101,6 +106,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 			ops:   ops,
 		})
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -122,7 +129,8 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 				}
 				p.buf = append(p.buf, p.fieldBuf...)
 			default:
-				p.logger.Panic("unknown substitution kind", zap.Int("substitution_kind", int(op.Kind)))
+				p.criticalErrorHandler.OnCriticalError(fmt.Errorf("unknown substitution kind: %d", op.Kind))
+				return pipeline.ActionDiscard
 			}
 		}
 

@@ -3,8 +3,6 @@ package substitution
 import (
 	"fmt"
 	"strings"
-
-	"go.uber.org/zap"
 )
 
 const (
@@ -29,12 +27,12 @@ type FieldFilter interface {
 
 // parseFilterOps parses a chain of field filters from substitution string
 // `${field|filter1|filter2|...|filterN}` -> `<filter1>,<filter2>,...,<filterN>`.
-func parseFilterOps(substitution string, pipePos, endPos int, filterBuf []byte, logger *zap.Logger) ([]FieldFilter, error) {
+func parseFilterOps(substitution string, pipePos, endPos int, filterBuf []byte) ([]FieldFilter, error) {
 	var filterOps []FieldFilter
 	offset := 0
 	for pipePos != -1 {
 		pipePos += offset
-		filterOp, filterEndPos, err := parseFilter(substitution[pipePos+1:endPos], logger)
+		filterOp, filterEndPos, err := parseFilter(substitution[pipePos+1 : endPos])
 		if err != nil {
 			return nil, err
 		}
@@ -52,13 +50,13 @@ func parseFilterOps(substitution string, pipePos, endPos int, filterBuf []byte, 
 }
 
 // parseFilter parses filter data from string with filter args if present in format "<filter-name>(<arg1>, <arg2>, ...)".
-func parseFilter(data string, logger *zap.Logger) (FieldFilter, int, error) {
+func parseFilter(data string) (FieldFilter, int, error) {
 	origDataLen := len(data)
 	data = strings.TrimLeft(data, " ")
 	offset := origDataLen - len(data)
 	switch {
 	case strings.HasPrefix(data, regexFilterPrefix):
-		return parseRegexFilter(data, offset, logger)
+		return parseRegexFilter(data, offset)
 	case strings.HasPrefix(data, trimFilterPrefix):
 		return parseTrimFilter(data, offset)
 	case strings.HasPrefix(data, trimToFilterPrefix):

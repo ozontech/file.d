@@ -22,21 +22,23 @@ It sends event batches into files.
 }*/
 
 type Plugable interface {
-	Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams)
+	Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error
 	Out(event *pipeline.Event)
 	Stop()
 }
 
 type Plugin struct {
-	controller     pipeline.OutputPluginController
-	logger         *zap.SugaredLogger
-	config         *Config
-	avgEventSize   int
-	batcher        *pipeline.Batcher
-	file           *os.File
-	cancel         context.CancelFunc
-	idx            int
-	nextSealUpTime time.Time
+	controller pipeline.OutputPluginController
+	logger     *zap.SugaredLogger
+	config     *Config
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
+	avgEventSize         int
+	batcher              *pipeline.Batcher
+	file                 *os.File
+	cancel               context.CancelFunc
+	idx                  int
+	nextSealUpTime       time.Time
 
 	targetDir     string
 	fileExtension string
@@ -124,10 +126,11 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger
 	p.config = config.(*Config)
+	p.criticalErrorHandler = params.CriticalErrorHandler
 
 	dir, file := filepath.Split(p.config.TargetFile)
 	p.targetDir = dir
@@ -152,23 +155,34 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.cancel = cancel
 
 	if err := os.MkdirAll(p.targetDir, os.ModePerm); err != nil {
-		p.logger.Fatalf("could not create target dir: %s, error: %s", p.targetDir, err.Error())
+		return fmt.Errorf("could not create target dir %q: %w", p.targetDir, err)
 	}
 
-	p.idx = p.getStartIdx()
-	p.createNew()
-	p.setNextSealUpTime()
+	idx, err := p.getStartIdx()
+	if err != nil {
+		return err
+	}
+	p.idx = idx
+
+	if err := p.createNew(); err != nil {
+		return err
+	}
+	if err := p.setNextSealUpTime(); err != nil {
+		return err
+	}
 
 	if p.file == nil {
-		p.logger.Panic("file struct is nil!")
+		return fmt.Errorf("file struct is nil")
 	}
 	if p.nextSealUpTime.IsZero() {
-		p.logger.Panic("next seal up time is nil!")
+		return fmt.Errorf("next seal up time is nil")
 	}
 
 	go p.fileSealUpTicker(ctx)
 
 	p.batcher.Start(ctx)
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -202,7 +216,12 @@ func (p *Plugin) out(workerData *pipeline.WorkerData, batch *pipeline.Batch) {
 	})
 	data.outBuf = outBuf
 
-	p.write(outBuf)
+	// On a write error the pipeline is stopped via the critical error handler.
+	// We must not do any further work here and must not let the batcher commit
+	// the batch; the events are re-read on restart (at-least-once).
+	if err := p.write(outBuf); err != nil {
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not write into the file: %s, error: %s", p.file.Name(), err.Error()))
+	}
 }
 
 func (p *Plugin) fileSealUpTicker(ctx context.Context) {
@@ -218,32 +237,32 @@ func (p *Plugin) fileSealUpTicker(ctx context.Context) {
 	}
 }
 
-func (p *Plugin) setNextSealUpTime() {
+func (p *Plugin) setNextSealUpTime() error {
 	ts := p.tsFileName[0 : len(p.tsFileName)-len(fileNameSeparator)-len(p.fileName)-len(p.fileExtension)]
 	t, err := strconv.ParseInt(ts, 10, 64)
 	if err != nil {
-		p.logger.Panicf("coult nod convert timestamp to int for file: %s, error: %s", p.tsFileName, err.Error())
+		return fmt.Errorf("could not convert timestamp to int for file %s: %w", p.tsFileName, err)
 	}
 	creationTime := time.Unix(t, 0)
 	p.nextSealUpTime = creationTime.Add(p.config.RetentionInterval_)
+	return nil
 }
 
-func (p *Plugin) write(data []byte) {
+func (p *Plugin) write(data []byte) error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if _, err := p.file.Write(data); err != nil {
-		p.logger.Fatalf("could not write into the file: %s, error: %s", p.file.Name(), err.Error())
-	}
+	_, err := p.file.Write(data)
+	return err
 }
 
-func (p *Plugin) createNew() {
+func (p *Plugin) createNew() error {
 	p.tsFileName = fmt.Sprintf("%d%s%s%s", time.Now().Unix(), fileNameSeparator, p.fileName, p.fileExtension)
 	logger.Infof("tsFileName in createNew=%s", p.tsFileName)
 	f := fmt.Sprintf("%s%s", p.targetDir, p.tsFileName)
 	pattern := fmt.Sprintf("%s*%s%s%s", p.targetDir, fileNameSeparator, p.fileName, p.fileExtension)
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
-		p.logger.Fatalf("can't glob: pattern=%s, err=%ss", pattern, err.Error())
+		return fmt.Errorf("can't glob: pattern=%s, err: %w", pattern, err)
 	}
 	if len(matches) == 1 {
 		p.tsFileName = path.Base(matches[0])
@@ -251,16 +270,18 @@ func (p *Plugin) createNew() {
 	}
 	file, err := os.OpenFile(f, os.O_CREATE|os.O_APPEND|os.O_RDWR, os.FileMode(p.config.FileMode_))
 	if err != nil {
-		p.logger.Panicf("could not open or create file: %s, error: %s", f, err.Error())
+		return fmt.Errorf("could not open or create file %s: %w", f, err)
 	}
 	p.file = file
+	return nil
 }
 
 // sealUp manages current file: renames, closes, and creates new.
 func (p *Plugin) sealUp() {
 	info, err := p.file.Stat()
 	if err != nil {
-		p.logger.Panicf("could not get info about file: %s, error: %s", p.file.Name(), err.Error())
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not get info about file: %s, error: %s", p.file.Name(), err.Error()))
+		return
 	}
 	if info.Size() == 0 {
 		return
@@ -271,11 +292,16 @@ func (p *Plugin) sealUp() {
 	p.rename(newFileName)
 	oldFile := p.file
 	p.mu.Lock()
-	p.createNew()
+	if err := p.createNew(); err != nil {
+		p.mu.Unlock()
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not create new file: %s", err.Error()))
+		return
+	}
 	p.nextSealUpTime = time.Now().Add(p.config.RetentionInterval_)
 	p.mu.Unlock()
 	if err := oldFile.Close(); err != nil {
-		p.logger.Panicf("could not close file: %s, error: %s", oldFile.Name(), err.Error())
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not close file: %s, error: %s", oldFile.Name(), err.Error()))
+		return
 	}
 	logger.Infof("sealing file, newFileName=%s", newFileName)
 	if p.SealUpCallback != nil {
@@ -286,16 +312,17 @@ func (p *Plugin) sealUp() {
 func (p *Plugin) rename(newFileName string) {
 	f := fmt.Sprintf("%s%s", p.targetDir, p.tsFileName)
 	if err := os.Rename(f, newFileName); err != nil {
-		p.logger.Panicf("could not rename file, error: %s", err.Error())
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("could not rename file, error: %s", err.Error()))
+		return
 	}
 	p.idx++
 }
 
-func (p *Plugin) getStartIdx() int {
+func (p *Plugin) getStartIdx() (int, error) {
 	pattern := fmt.Sprintf("%s/%s%s*%s*%s", p.targetDir, p.fileName, fileNameSeparator, fileNameSeparator, p.fileExtension)
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
-		p.logger.Panic(err.Error())
+		return 0, fmt.Errorf("can't glob: pattern=%s, err: %w", pattern, err)
 	}
 	idx := -1
 	for _, v := range matches {
@@ -310,5 +337,5 @@ func (p *Plugin) getStartIdx() int {
 		}
 	}
 	idx++
-	return idx
+	return idx, nil
 }

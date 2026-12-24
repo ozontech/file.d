@@ -1,6 +1,7 @@
 package file
 
 import (
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"time"
@@ -40,6 +41,8 @@ type Plugin struct {
 	config *Config
 	logger *zap.SugaredLogger
 	params *pipeline.InputPluginParams
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 
 	workers     []*worker
 	jobProvider *jobProvider
@@ -211,21 +214,18 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginParams) error {
 	p.logger = params.Logger
 	p.params = params
 	p.config = config.(*Config)
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.registerMetrics(params.MetricCtl)
 
 	p.config.OffsetsFileTmp = p.config.OffsetsFile + ".atomic"
 
 	offsetFilePath := filepath.Clean(p.config.OffsetsFile)
 	if pipelineName, alreadyUsed := offsetFiles[offsetFilePath]; alreadyUsed {
-		p.logger.Fatalf(
-			"offset file %s is already used in pipeline %s",
-			p.config.OffsetsFile,
-			pipelineName,
-		)
+		return fmt.Errorf("offset file %s is already used in pipeline %s", p.config.OffsetsFile, pipelineName)
 	} else {
 		offsetFiles[offsetFilePath] = params.PipelineName
 	}
@@ -233,14 +233,14 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	for _, pattern := range p.config.Paths.Include {
 		_, err := doublestar.PathMatch(pattern, ".")
 		if err != nil {
-			p.logger.Fatalf("wrong paths include pattern %q: %s", pattern, err.Error())
+			return fmt.Errorf("wrong paths include pattern %q: %w", pattern, err)
 		}
 	}
 
 	for _, pattern := range p.config.Paths.Exclude {
 		_, err := doublestar.PathMatch(pattern, ".")
 		if err != nil {
-			p.logger.Fatalf("wrong paths exclude pattern %q: %s", pattern, err.Error())
+			return fmt.Errorf("wrong paths exclude pattern %q: %w", pattern, err)
 		}
 	}
 
@@ -254,12 +254,17 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 		),
 		p.logger,
 	)
+	p.jobProvider.criticalErrorHandler = p.criticalErrorHandler
 
 	ResetterRegistryInstance.AddResetter(params.PipelineName, p)
 	InfoRegistryInstance.AddPlugin(params.PipelineName, p)
 
 	p.startWorkers()
-	p.jobProvider.start()
+	if err := p.jobProvider.start(); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
@@ -274,8 +279,9 @@ func (p *Plugin) startWorkers() {
 	p.workers = make([]*worker, p.config.WorkersCount_)
 	for i := range p.workers {
 		p.workers[i] = &worker{
-			maxEventSize:       p.params.PipelineSettings.MaxEventSize,
-			cutOffEventByLimit: p.params.PipelineSettings.CutOffEventByLimit,
+			maxEventSize:         p.params.PipelineSettings.MaxEventSize,
+			cutOffEventByLimit:   p.params.PipelineSettings.CutOffEventByLimit,
+			criticalErrorHandler: p.criticalErrorHandler,
 		}
 		if len(p.config.Meta) > 0 {
 			p.workers[i].metaTemplater = metadata.NewMetaTemplater(
@@ -295,6 +301,10 @@ func (p *Plugin) Commit(event *pipeline.Event) {
 }
 
 func (p *Plugin) Stop() {
+	if p.jobProvider == nil {
+		return
+	}
+
 	p.logger.Infof("stopping %d workers", len(p.workers))
 	for range p.workers {
 		p.jobProvider.jobsChan <- nil

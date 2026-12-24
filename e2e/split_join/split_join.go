@@ -63,13 +63,15 @@ func (c *Config) Configure(t *testing.T, conf *cfg.Config, pipelineName string) 
 		HeartbeatInterval_:   10 * time.Second,
 	}
 
-	c.client = kafka_in.NewClient(context.Background(), config,
+	var err error
+	c.client, err = kafka_in.NewClient(context.Background(), config,
 		zap.NewNop().WithOptions(zap.WithFatalHook(zapcore.WriteThenPanic)),
 		Consumer{}, nil,
 	)
+	r.NoError(err)
 
 	adminClient := kadm.NewClient(c.client)
-	_, err := adminClient.CreateTopic(context.TODO(), 1, 1, nil, c.topic)
+	_, err = adminClient.CreateTopic(context.TODO(), 1, 1, nil, c.topic)
 	r.NoError(err)
 
 	// create consumer group

@@ -22,6 +22,7 @@ import (
 	"github.com/ozontech/file.d/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
 
@@ -47,10 +48,10 @@ type testS3Plugin struct {
 	objStoreF objStoreFactory
 }
 
-func (p *testS3Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *testS3Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.Plugin.rnd = *rand.New(rand.NewSource(time.Now().UnixNano()))
 	p.registerMetrics(params.MetricCtl)
-	p.StartWithMinio(config, params, p.objStoreF)
+	return p.StartWithMinio(config, params, p.objStoreF)
 }
 
 //nolint:gocritic
@@ -412,7 +413,8 @@ func newPipeline(t *testing.T, configOutput *Config, objStoreF objStoreFactory) 
 		},
 	}
 
-	p := pipeline.New("test_pipeline", settings, prometheus.NewRegistry(), zap.NewNop())
+	p, err := pipeline.New("test_pipeline", settings, prometheus.NewRegistry(), zap.NewNop())
+	require.NoError(t, err)
 	p.DisableParallelism()
 	p.EnableEventLog()
 
@@ -467,7 +469,9 @@ func TestStartPanic(t *testing.T) {
 
 	assert.NotNil(t, p, "could not create new pipeline")
 
-	assert.Panics(t, p.Start)
+	assert.Panics(t, func() {
+		_ = p.Start()
+	})
 }
 
 func TestStartWithSendProblems(t *testing.T) {

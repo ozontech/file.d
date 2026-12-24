@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"os/signal"
@@ -75,9 +76,6 @@ import (
 )
 
 var (
-	fileD *fd.FileD
-	exit  = make(chan bool)
-
 	config        = kingpin.Flag("config", `Config file name (to add a config file you can repeat the argument)`).Required().ExistingFiles()
 	http          = kingpin.Flag("http", `HTTP listen addr eg. ":9000", "off" to disable`).Default(":9000").String()
 	memLimitRatio = kingpin.Flag(
@@ -97,7 +95,10 @@ func main() {
 
 	logger.Infof("Hi! I'm file.d version=%s", buildinfo.Version)
 
-	setRuntimeSettings()
+	if err := setRuntimeSettings(); err != nil {
+		logger.Error(err)
+		os.Exit(1)
+	}
 	insaneJSON.DisableBeautifulErrors = true
 	insaneJSON.StartNodePoolSize = pipeline.DefaultJSONNodePoolSize
 	if *disableFieldsCaching {
@@ -108,69 +109,149 @@ func main() {
 
 	_, _ = maxprocs.Set(maxprocs.Logger(logger.Debugf))
 
-	go listenSignals()
-	go start()
-
-	<-exit
+	if err := run(); err != nil {
+		logger.Error(err)
+		os.Exit(1)
+	}
 	logger.Infof("see you soon...")
 }
 
-func start() {
-	appCfg := cfg.NewConfigFromFiles(*config)
+func run() error {
+	signalCh := make(chan os.Signal, 1)
+	signal.Notify(signalCh, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	defer func() {
+		signal.Stop(signalCh)
+	}()
 
-	fileD = fd.New(appCfg, *http)
-	fileD.Start()
-}
-
-func listenSignals() {
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	gracefulShutdownDuration := time.Second * 3
+	var fileD *fd.FileD
+	interrupted := false
+	reloadRequired := false
 
 	for {
-		s := <-signalChan
+		if fileD == nil {
+			// acquiring file.d instance
+			startResultCh := start()
+			for {
+				select {
+				case sig := <-signalCh:
+					logger.Infof("%s received", sig)
+					switch sig {
+					case syscall.SIGHUP:
+						reloadRequired = true
+					case syscall.SIGINT, syscall.SIGTERM:
+						if interrupted {
+							return fmt.Errorf("force exit")
+						}
+						interrupted = true
+					default:
+						logger.Infof("%s ignored", sig)
+						continue
+					}
+				case startResult := <-startResultCh:
+					if startResult.err != nil {
+						return startResult.err
+					}
+					fileD = startResult.fileD
+				}
 
-		switch s {
-		case syscall.SIGHUP:
-			logger.Infof("SIGHUP received")
-
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
-			err := fileD.Stop(ctx)
-			if err != nil {
-				logger.Fatalf("can't stop file.d with SIGHUP: %s", err.Error())
+				// fileD instance acquired, so we can exit loop
+				if fileD != nil {
+					break
+				}
 			}
-			cancel()
+		}
 
-			start()
-		case syscall.SIGINT, syscall.SIGTERM:
-			logger.Infof("SIGTERM or SIGINT received")
+		if interrupted {
+			return stop(fileD, gracefulShutdownDuration)
+		}
 
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
-			err := fileD.Stop(ctx)
-			if err != nil {
-				logger.Fatalf("can't stop file.d with SIGTERM or SIGINT: %s", err.Error())
+		if reloadRequired {
+			reloadRequired = false
+			if err := stop(fileD, gracefulShutdownDuration); err != nil {
+				return err
 			}
-			cancel()
+			fileD = nil
+			logger.Info("reloading")
+			continue
+		}
 
-			exit <- true
+		select {
+		case sig := <-signalCh:
+			logger.Infof("%s received", sig)
+
+			switch sig {
+			case syscall.SIGHUP:
+				if err := stop(fileD, gracefulShutdownDuration); err != nil {
+					return err
+				}
+				fileD = nil
+				logger.Info("reloading")
+			case syscall.SIGINT, syscall.SIGTERM:
+				return stop(fileD, gracefulShutdownDuration)
+			default:
+				logger.Infof("%s ignored", sig)
+			}
+		case err := <-fileD.CriticalErrors():
+			logger.Errorf("critical error received, graceful shutdown: %s", err)
+			if stopErr := stop(fileD, gracefulShutdownDuration); stopErr != nil {
+				return fmt.Errorf("critical error: %v; shutdown error: %w", err, stopErr)
+			}
+			return fmt.Errorf("critical error: %w", err)
 		}
 	}
 }
 
-func setRuntimeSettings() {
-	setGOMEMLIMIT()
-	setGOGC()
+type startResult struct {
+	fileD *fd.FileD
+	err   error
 }
 
-func setGOMEMLIMIT() {
+func start() <-chan startResult {
+	resultCh := make(chan startResult)
+	go func() {
+		appCfg, err := cfg.NewConfigFromFiles(*config)
+		if err != nil {
+			resultCh <- startResult{err: err}
+			return
+		}
+
+		fileD := fd.New(appCfg, *http)
+		if err := fileD.Start(); err != nil {
+			resultCh <- startResult{err: err}
+			return
+		}
+
+		resultCh <- startResult{fileD: fileD}
+	}()
+	return resultCh
+}
+
+func stop(fileD *fd.FileD, timeout time.Duration) error { //nolint:unparam
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return fileD.Stop(ctx)
+}
+
+func setRuntimeSettings() error {
+	if err := setGOMEMLIMIT(); err != nil {
+		return err
+	}
+	setGOGC()
+	return nil
+}
+
+func setGOMEMLIMIT() error {
 	if *memLimitRatio == 0 {
-		return
+		return nil
 	}
 
 	memLimit, err := memlimit.SetGoMemLimit(*memLimitRatio)
 	if err != nil {
-		logger.Fatal("can't set GOMEMLIMIT: %s", err)
+		return fmt.Errorf("can't set GOMEMLIMIT: %w", err)
 	}
 	logger.Warnf("GOMEMLIMIT=%v", memLimit)
+	return nil
 }
 
 // setGOGC initializes GOGC with the value from the environment variable.

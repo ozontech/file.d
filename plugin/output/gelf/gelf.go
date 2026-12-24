@@ -2,6 +2,7 @@ package gelf
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -199,7 +200,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger
 	p.avgEventSize = params.PipelineSettings.AvgEventSize
@@ -214,7 +215,7 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	format, err := xtime.ParseFormatName(p.config.TimestampFieldFormat)
 	if err != nil {
 		// TODO: refactor plugin code to unify with datetime parsing in other plugins
-		params.Logger.Errorf("unknown time format: %s", err.Error())
+		return fmt.Errorf("unknown time format: %w", err)
 	}
 	p.config.timestampFieldFormat = format
 	p.config.levelField = pipeline.ByteToStringUnsafe(p.formatExtraField(nil, p.config.LevelField))
@@ -265,6 +266,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	)
 
 	p.batcher.Start(context.TODO())
+
+	return nil
 }
 
 func (p *Plugin) Stop() {

@@ -209,10 +209,10 @@ func factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginParams) error {
 	p.config = config.(*Config)
 	if err := p.config.validate(); err != nil {
-		params.Logger.Fatalf("invalid config: %s", err.Error())
+		return fmt.Errorf("invalid config: %w", err)
 	}
 
 	if p.config.Mode == modeAllow {
@@ -231,6 +231,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 			}
 		}
 	}
+
+	return nil
 }
 
 func (p *Plugin) Stop() {}

@@ -33,8 +33,9 @@ type testOutputPlugin struct{}
 
 type testOutputConfig struct{}
 
-func (p *testInputPlugin) Start(_ pipeline.AnyConfig, _ *pipeline.InputPluginParams) {
+func (p *testInputPlugin) Start(_ pipeline.AnyConfig, _ *pipeline.InputPluginParams) error {
 	<-p.startCh
+	return nil
 }
 
 func (p *testInputPlugin) Stop()                    {}
@@ -43,9 +44,11 @@ func (p *testInputPlugin) PassEvent(_ *pipeline.Event) bool {
 	return true
 }
 
-func (p *testOutputPlugin) Start(_ pipeline.AnyConfig, _ *pipeline.OutputPluginParams) {}
-func (p *testOutputPlugin) Stop()                                                      {}
-func (p *testOutputPlugin) Out(_ *pipeline.Event)                                      {}
+func (p *testOutputPlugin) Start(_ pipeline.AnyConfig, _ *pipeline.OutputPluginParams) error {
+	return nil
+}
+func (p *testOutputPlugin) Stop()                 {}
+func (p *testOutputPlugin) Out(_ *pipeline.Event) {}
 
 func testInputFactory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &testInputPlugin{startCh: probeTestInputStartCh}, &testInputConfig{}

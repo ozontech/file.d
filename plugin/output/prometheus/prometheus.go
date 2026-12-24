@@ -194,7 +194,7 @@ func Factory() (pipeline.AnyPlugin, pipeline.AnyConfig) {
 	return &Plugin{}, &Config{}
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
@@ -202,11 +202,15 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.collector = newCollector(p, 15*time.Second, p.logger)
 
 	if p.client == nil {
-		p.buildTLSConfig()
+		if err := p.buildTLSConfig(); err != nil {
+			return err
+		}
 		p.prepareClient()
 	}
 	p.isAvailable.Store(true)
 	p.retryChan = make(chan struct{})
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -417,9 +421,9 @@ func (p *Plugin) getAuthHeader() string {
 	return ""
 }
 
-func (p *Plugin) buildTLSConfig() {
+func (p *Plugin) buildTLSConfig() error {
 	if p.config.TLS == nil {
-		return
+		return nil
 	}
 
 	b := xtls.NewConfigBuilder()
@@ -427,15 +431,16 @@ func (p *Plugin) buildTLSConfig() {
 
 	if tlsCfg.CACert != "" {
 		if err := b.AppendCARoot(tlsCfg.CACert); err != nil {
-			p.logger.Fatal("can't append CA root", zap.Error(err))
+			return fmt.Errorf("can't append CA root: %w", err)
 		}
 	}
 	if tlsCfg.ClientCert != "" && tlsCfg.ClientKey != "" {
 		if err := b.AppendX509KeyPair(tlsCfg.ClientCert, tlsCfg.ClientKey); err != nil {
-			p.logger.Fatal("can't append X509 key pair", zap.Error(err))
+			return fmt.Errorf("can't append X509 key pair: %w", err)
 		}
 	}
 	b.SetSkipVerify(tlsCfg.Insecure)
 
 	p.tlsConfig = b.Build()
+	return nil
 }

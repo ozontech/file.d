@@ -71,6 +71,7 @@ type mockController struct {
 
 func (m *mockController) Commit(_ *pipeline.Event) {}
 func (m *mockController) Error(_ string)           {}
+func (m *mockController) ShouldStop() bool         { return false }
 
 // wrapInArray wraps a metric object JSON in an array
 func wrapInArray(metricJSON string) *insaneJSON.Root {

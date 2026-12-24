@@ -5,10 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 )
-
-var lg = zap.NewExample()
 
 func TestParseSubstitution(t *testing.T) {
 	tests := []struct {
@@ -666,7 +663,7 @@ func TestParseSubstitution(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result, err := ParseSubstitution(tt.substitution, nil, lg)
+			result, err := ParseSubstitution(tt.substitution, nil)
 			require.Equal(t, tt.wantErr, err != nil, "no error was expected")
 			if tt.wantErr {
 				return
@@ -917,7 +914,7 @@ func TestFilterApply(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			subOps, err := ParseSubstitution(tt.substitution, nil, lg)
+			subOps, err := ParseSubstitution(tt.substitution, nil)
 			require.NoError(t, err)
 			data := make([]byte, 0, len(tt.data))
 			data = append(data, []byte(tt.data)...)

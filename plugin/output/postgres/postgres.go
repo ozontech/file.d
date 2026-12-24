@@ -99,9 +99,11 @@ type Plugin struct {
 	controller pipeline.OutputPluginController
 	logger     *zap.SugaredLogger
 	config     *Config
-	batcher    *pipeline.RetriableBatcher
-	ctx        context.Context
-	cancelFunc context.CancelFunc
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
+	batcher              *pipeline.RetriableBatcher
+	ctx                  context.Context
+	cancelFunc           context.CancelFunc
 
 	queryBuilder PgQueryBuilder
 	pool         PgxIface
@@ -236,44 +238,45 @@ func (p *Plugin) registerMetrics(ctl *metric.Ctl) {
 	p.insertErrorsMetric = ctl.RegisterCounter("output_postgres_insert_errors_total", "Total pgsql insert errors")
 }
 
-func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) {
+func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginParams) error {
 	p.controller = params.Controller
 	p.logger = params.Logger
 	p.config = config.(*Config)
+	p.criticalErrorHandler = params.CriticalErrorHandler
 	p.ctx = context.Background()
 	p.registerMetrics(params.MetricCtl)
 
 	if len(p.config.Columns) == 0 {
-		p.logger.Fatal("can't start plugin, no columns in config")
+		return fmt.Errorf("can't start plugin, no columns in config")
 	}
 
 	if p.config.Retry < 1 {
-		p.logger.Fatal("'retry' can't be <1")
+		return fmt.Errorf("'retry' can't be <1")
 	}
 	if p.config.Retention_ < 1 {
-		p.logger.Fatal("'retention' can't be <1")
+		return fmt.Errorf("'retention' can't be <1")
 	}
 	if p.config.DBRequestTimeout_ < 1 {
-		p.logger.Fatal("'db_request_timeout' can't be <1")
+		return fmt.Errorf("'db_request_timeout' can't be <1")
 	}
 	if p.config.DBHealthCheckPeriod_ < 1 {
-		p.logger.Fatal("'db_health_check_period' can't be <1")
+		return fmt.Errorf("'db_health_check_period' can't be <1")
 	}
 
 	queryBuilder, err := NewQueryBuilder(p.config.Columns, p.config.Table)
 	if err != nil {
-		p.logger.Fatal(err)
+		return fmt.Errorf("can't create query builder: %w", err)
 	}
 	p.queryBuilder = queryBuilder
 
 	pgCfg, err := p.parsePGConfig()
 	if err != nil {
-		p.logger.Fatalf("can't create pgsql config: %v", err)
+		return fmt.Errorf("can't create pgsql config: %w", err)
 	}
 
 	pool, err := pgxpool.ConnectConfig(p.ctx, pgCfg)
 	if err != nil {
-		p.logger.Fatalf("can't create pgsql pool: %v", err)
+		return fmt.Errorf("can't create pgsql pool: %w", err)
 	}
 	p.pool = pool
 
@@ -325,6 +328,8 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.OutputPluginP
 	p.cancelFunc = cancel
 
 	p.batcher.Start(ctx)
+
+	return nil
 }
 
 func (p *Plugin) Stop() {
@@ -347,6 +352,7 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 	// Deduplicate events, pg can't do upsert with duplication.
 	uniqueEventsMap := make(map[string]struct{}, p.config.BatchSize_)
 	var anyValidValue bool
+	var criticalErr error
 
 	batch.ForEach(func(event *pipeline.Event) {
 		fieldValues, uniqueID, err := p.processEvent(event, pgFields, uniqFields)
@@ -356,11 +362,15 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 				errors.Is(err, ErrTimestampFromDistantPastOrFuture):
 				p.discardedEventMetric.Inc()
 				if p.config.StrictFields || p.config.Strict {
-					p.logger.Fatal(err)
+					criticalErr = err
+					p.criticalErrorHandler.OnCriticalError(err)
+					return
 				}
 				p.logger.Error(err)
 			default: // protection from foolproof.
-				p.logger.Fatalf("undefined error: %w", err)
+				criticalErr = err
+				p.criticalErrorHandler.OnCriticalError(fmt.Errorf("undefined error: %w", err))
+				return
 			}
 
 			return
@@ -378,6 +388,14 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 			anyValidValue = true
 		}
 	})
+
+	// A critical error was reported while processing the batch: don't build or
+	// execute SQL. The batcher will skip committing this batch, so the events
+	// are re-read on restart (at-least-once).
+	if criticalErr != nil {
+		return nil
+	}
+
 	builder = builder.Suffix(p.queryBuilder.GetPostfix()).PlaceholderFormat(sq.Dollar)
 
 	// no valid events passed.
@@ -387,7 +405,8 @@ func (p *Plugin) out(_ *pipeline.WorkerData, batch *pipeline.Batch) error {
 
 	query, args, err := builder.ToSql()
 	if err != nil {
-		p.logger.Fatalf("Invalid SQL. query: %s, args: %v, err: %v", query, args, err)
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("Invalid SQL. query: %s, args: %v, err: %v", query, args, err))
+		return nil
 	}
 
 	var argsSliceInterface = make([]any, len(args)+1)

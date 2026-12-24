@@ -19,20 +19,20 @@ const (
 type PluginKind string
 
 type InputPlugin interface {
-	Start(config AnyConfig, params *InputPluginParams)
+	Start(config AnyConfig, params *InputPluginParams) error
 	Stop()
 	Commit(*Event)
 	PassEvent(event *Event) bool
 }
 
 type ActionPlugin interface {
-	Start(config AnyConfig, params *ActionPluginParams)
+	Start(config AnyConfig, params *ActionPluginParams) error
 	Stop()
 	Do(*Event) ActionResult
 }
 
 type OutputPlugin interface {
-	Start(config AnyConfig, params *OutputPluginParams)
+	Start(config AnyConfig, params *OutputPluginParams) error
 	Stop()
 	Out(*Event)
 }
@@ -47,6 +47,8 @@ type PluginDefaultParams struct {
 	PipelineName     string
 	PipelineSettings *Settings
 	MetricCtl        *metric.Ctl
+
+	CriticalErrorHandler CriticalErrorHandler
 }
 
 type ActionPluginParams struct {

@@ -1,9 +1,9 @@
 package file
 
 import (
+	"fmt"
 	"sync"
 
-	"github.com/ozontech/file.d/logger"
 	"github.com/ozontech/file.d/pipeline"
 )
 
@@ -15,10 +15,20 @@ type Plugins struct {
 	// they separated from plugins to avoid races and reduce locking complexity.
 	dynamicPlugins map[string]Plugable
 	mu             sync.RWMutex
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 }
 
 func NewFilePlugins(plugins map[string]Plugable) *Plugins {
-	return &Plugins{plugins: plugins, dynamicPlugins: make(map[string]Plugable)}
+	return &Plugins{
+		plugins:              plugins,
+		dynamicPlugins:       make(map[string]Plugable),
+		criticalErrorHandler: pipeline.NoopCriticalErrorHandler,
+	}
+}
+
+func (p *Plugins) SetCriticalErrorHandler(handler pipeline.CriticalErrorHandler) {
+	p.criticalErrorHandler = handler
 }
 
 func (p *Plugins) Out(event *pipeline.Event, selector pipeline.PluginSelector) {
@@ -26,7 +36,7 @@ func (p *Plugins) Out(event *pipeline.Event, selector pipeline.PluginSelector) {
 	case pipeline.ByNameSelector:
 		p.out(event, selector)
 	default:
-		logger.Fatalf("PluginSelector type didn't set for event=%v, selector=%v", event, selector)
+		p.criticalErrorHandler.OnCriticalError(fmt.Errorf("PluginSelector type didn't set for event=%v, selector=%v", event, selector))
 	}
 }
 
@@ -42,13 +52,17 @@ func (p *Plugins) out(event *pipeline.Event, selector pipeline.PluginSelector) {
 }
 
 // Start runs all plugins.
-func (p *Plugins) Start(starterData pipeline.PluginsStarterMap) {
+func (p *Plugins) Start(starterData pipeline.PluginsStarterMap) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	for plugName, plug := range p.plugins {
-		plug.Start(starterData[plugName].Config, starterData[plugName].Params)
+		if err := plug.Start(starterData[plugName].Config, starterData[plugName].Params); err != nil {
+			return fmt.Errorf("can't start plugin %q: %w", plugName, err)
+		}
 	}
+
+	return nil
 }
 
 // Stop stops all plugins (very useful comment).

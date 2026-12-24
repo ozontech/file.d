@@ -48,7 +48,9 @@ func (s *streamer) start() {
 }
 
 func (s *streamer) stop() {
-	s.shouldStop.Store(true)
+	if !s.shouldStop.CompareAndSwap(false, true) {
+		return
+	}
 
 	s.mu.Lock()
 	for _, source := range s.streams {
@@ -57,6 +59,10 @@ func (s *streamer) stop() {
 		}
 	}
 	s.mu.Unlock()
+
+	s.chargedMu.Lock()
+	s.chargedCond.Broadcast()
+	s.chargedMu.Unlock()
 }
 
 func (s *streamer) putEvent(streamID StreamID, streamName StreamName, event *Event) uint64 {

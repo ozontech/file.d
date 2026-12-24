@@ -64,6 +64,8 @@ type limiterConfig struct {
 	limiterDistributionField string
 	limitsFile               string
 	limitsFileTmp            string
+
+	criticalErrorHandler pipeline.CriticalErrorHandler
 }
 
 type limitCfg struct {
@@ -110,7 +112,7 @@ type limitersMap struct {
 	limitDistrMetrics *limitDistributionMetrics
 }
 
-func newLimitersMap(lmCfg limitersMapConfig, redisOpts *xredis.Options) *limitersMap {
+func newLimitersMap(lmCfg limitersMapConfig, redisOpts *xredis.Options) (*limitersMap, error) {
 	nowTs := time.Now().UnixMicro()
 	lm := &limitersMap{
 		ctx:         lmCfg.ctx,
@@ -135,7 +137,7 @@ func newLimitersMap(lmCfg limitersMapConfig, redisOpts *xredis.Options) *limiter
 		if pingErr := lm.limiterCfg.redisClient.Ping(lm.ctx).Err(); pingErr != nil {
 			msg := fmt.Sprintf("can't ping redis: %s", pingErr.Error())
 			if lmCfg.isStrict {
-				lm.logger.Fatal(msg)
+				return nil, fmt.Errorf("%s", msg)
 			}
 			lm.logger.Error(msg)
 			lm.logger.Warnf(
@@ -147,7 +149,7 @@ func newLimitersMap(lmCfg limitersMapConfig, redisOpts *xredis.Options) *limiter
 			lm.logger.Info("connected to redis")
 		}
 	}
-	return lm
+	return lm, nil
 }
 
 func (l *limitersMap) syncWorker(jobCh <-chan limiter, wg *sync.WaitGroup) {
@@ -256,9 +258,9 @@ func (l *limitersMap) newLimiter(throttleKey, keyLimitOverride string, rule *rul
 	case inMemoryBackend:
 		return newInMemoryLimiter(l.limiterCfg, &rule.limit, l.limitDistrMetrics, l.nowFn)
 	default:
-		l.logger.Panicf("unknown limiter backend: %s", l.limiterCfg.backend)
+		l.limiterCfg.criticalErrorHandler.OnCriticalError(fmt.Errorf("unknown limiter backend: %s", l.limiterCfg.backend))
+		return newInMemoryLimiter(l.limiterCfg, &rule.limit, l.limitDistrMetrics, l.nowFn)
 	}
-	return nil
 }
 
 // getOrAdd tries to get limiter from map by the given key. If key exists, updates it's generation
