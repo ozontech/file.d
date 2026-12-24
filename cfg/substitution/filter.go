@@ -12,6 +12,7 @@ const (
 	trimFilterPrefix       = "trim("
 	trimToFilterPrefix     = "trim_to("
 	cutFilterPrefix        = "cut("
+	splitJoinFilterPrefix  = "split_join("
 	replaceFilterPrefix    = "replace("
 	replaceAllFilterPrefix = "replace_all("
 
@@ -65,6 +66,8 @@ func parseFilter(data string, logger *zap.Logger) (FieldFilter, int, error) {
 		return parseTrimToFilter(data, offset)
 	case strings.HasPrefix(data, cutFilterPrefix):
 		return parseCutFilter(data, offset)
+	case strings.HasPrefix(data, splitJoinFilterPrefix):
+		return parseSplitJoinFilter(data, offset)
 	case strings.HasPrefix(data, replaceFilterPrefix):
 		return parseReplaceFilter(data, offset, false)
 	case strings.HasPrefix(data, replaceAllFilterPrefix):
@@ -78,7 +81,7 @@ func parseFilter(data string, logger *zap.Logger) (FieldFilter, int, error) {
 func parseFilterArgs(data string) ([]string, int, error) {
 	var args []string
 	// no args
-	if data[0] == ')' {
+	if strings.HasPrefix(data, ")") {
 		return args, 0, nil
 	}
 	argsEndPos := -1
@@ -109,6 +112,9 @@ gatherLoop:
 				argsEndPos = i
 				break gatherLoop
 			case b == ')' || b == ']':
+				if len(brackets) == 0 {
+					return nil, argsEndPos, fmt.Errorf("invalid brackets: %s", data)
+				}
 				lastBracket := brackets[len(brackets)-1]
 				switch {
 				case b == ')' && lastBracket != '(':

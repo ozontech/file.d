@@ -8,6 +8,8 @@ import (
 	"github.com/ozontech/file.d/test"
 	insaneJSON "github.com/ozontech/insane-json"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestModify(t *testing.T) {
@@ -36,6 +38,44 @@ func TestModify(t *testing.T) {
 
 	wg.Wait()
 	p.Stop()
+}
+
+func TestModifySplitJoin(t *testing.T) {
+	const keys = `request|split_join("after", "partitionSizes=[")|split_join("before", "]")|split_join("before", "=", ",")`
+	p := new(Plugin)
+	p.Start(&Config{
+		"_skip_empty": "true",
+		"topic":       "${" + keys + `|split_join("before_last", "-", ",")}`,
+		"partition":   "${" + keys + `|split_join("after_last", "-", ",")}`,
+	}, &pipeline.ActionPluginParams{Logger: zap.NewNop().Sugar()})
+	defer p.Stop()
+
+	type testCase struct {
+		name  string
+		input string
+		want  string
+	}
+	tests := []testCase{
+		{
+			name:  "incomplete item skips both fields",
+			input: `{"request":"partitionSizes=[orders-1=4,bad=3]","topic":"keep"}`,
+			want:  `{"request":"partitionSizes=[orders-1=4,bad=3]","topic":"keep"}`,
+		},
+		{
+			name:  "preserve source and extract arbitrary values",
+			input: `{"request":"{partitionSizes=[orders-02=4=5, user-events-x=foo]}"}`,
+			want:  `{"request":"{partitionSizes=[orders-02=4=5, user-events-x=foo]}","topic":"orders,user-events","partition":"02,x"}`,
+		},
+	}
+	event := &pipeline.Event{Root: insaneJSON.Spawn()}
+	defer insaneJSON.Release(event.Root)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, event.Root.DecodeString(tc.input))
+			p.Do(event)
+			assert.JSONEq(t, tc.want, event.Root.EncodeToString())
+		})
+	}
 }
 
 func TestModifyRegex(t *testing.T) {

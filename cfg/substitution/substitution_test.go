@@ -1,6 +1,7 @@
 package substitution
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,13 +12,14 @@ import (
 var lg = zap.NewExample()
 
 func TestParseSubstitution(t *testing.T) {
-	tests := []struct {
+	type testCase struct {
 		name         string
 		substitution string
 		data         [][]string
 		filters      [][][]any
 		wantErr      bool
-	}{
+	}
+	tests := []testCase{
 		{
 			name:         "no_filter_no_field",
 			substitution: `just value`,
@@ -507,6 +509,58 @@ func TestParseSubstitution(t *testing.T) {
 			wantErr:      true,
 		},
 		{
+			name:         "split_join_chain",
+			substitution: `${field|split_join("after", "items=") | split_join("before", "=", ", ") | split_join("after_last", "-", ", ")}`,
+			data:         [][]string{{"field"}},
+			filters: [][][]any{
+				{
+					{"after", "items="},
+					{"before", "=", ", "},
+					{"after_last", "-", ", "},
+				},
+			},
+		},
+		{
+			name:         "err_split_join_missing_arguments",
+			substitution: `${field|split_join(}`,
+			wantErr:      true,
+		},
+		{
+			name:         "err_split_join_unquoted_closing_bracket",
+			substitution: `${field|split_join("before", ])}`,
+			wantErr:      true,
+		},
+		{
+			name:         "err_split_join_missing_delimiter",
+			substitution: `${field|split_join("before")}`,
+			wantErr:      true,
+		},
+		{
+			name:         "err_split_join_extra_argument",
+			substitution: `${field|split_join("before", "=", ",", ";")}`,
+			wantErr:      true,
+		},
+		{
+			name:         "err_split_join_invalid_mode",
+			substitution: `${field|split_join("last", "=")}`,
+			wantErr:      true,
+		},
+		{
+			name:         "err_split_join_empty_delimiter",
+			substitution: `${field|split_join("after", "")}`,
+			wantErr:      true,
+		},
+		{
+			name:         "err_split_join_empty_item_separator",
+			substitution: `${field|split_join("after", "=", "")}`,
+			wantErr:      true,
+		},
+		{
+			name:         "err_split_join_non_string_argument",
+			substitution: `${field|split_join("before", 1)}`,
+			wantErr:      true,
+		},
+		{
 			name:         "replace_filter_ok",
 			substitution: `test ${field|replace("old","new",2)} test2`,
 			data: [][]string{
@@ -691,12 +745,13 @@ func TestParseSubstitution(t *testing.T) {
 }
 
 func TestFilterApply(t *testing.T) {
-	tests := []struct {
+	type testCase struct {
 		name         string
 		substitution string
 		data         string
 		want         string
-	}{
+	}
+	tests := []testCase{
 		{
 			name:         "ok_single_re_filter",
 			substitution: `${field|re("(re\\d)",-1,[1],"|")}`,
@@ -884,6 +939,78 @@ func TestFilterApply(t *testing.T) {
 			want:         `some data`,
 		},
 		{
+			name:         "split_join_before_literal_delimiter",
+			substitution: `${field|split_join("before", ".*")}`,
+			data:         "  a.*b.*c",
+			want:         "  a",
+		},
+		{
+			name:         "split_join_after",
+			substitution: `${field|split_join("after", "/")}`,
+			data:         "a/b/c",
+			want:         "b/c",
+		},
+		{
+			name:         "split_join_before_last",
+			substitution: `${field|split_join("before_last", "::")}`,
+			data:         "a::b::c",
+			want:         "a::b",
+		},
+		{
+			name:         "split_join_after_last",
+			substitution: `${field|split_join("after_last", "界")}`,
+			data:         "a界b界c  ",
+			want:         "c  ",
+		},
+		{
+			name:         "split_join_missing_delimiter",
+			substitution: `${field|split_join("before", "=")}`,
+			data:         "missing",
+			want:         "",
+		},
+		{
+			name:         "split_join_trim_list_items",
+			substitution: `${field|split_join("after", "=", ";;")}`,
+			data:         " service = api ;; zone = msk ",
+			want:         "api;;msk",
+		},
+		{
+			name:         "split_join_incomplete_item",
+			substitution: `${field|split_join("after_last", ":", ",")}`,
+			data:         "a:9092,b",
+			want:         "",
+		},
+		{
+			name:         "split_join_empty_side",
+			substitution: `${field|split_join("before", "=", ",")}`,
+			data:         "a=1,b=  ",
+			want:         "",
+		},
+		{
+			name:         "split_join_empty_item",
+			substitution: `${field|split_join("before", "=", ",")}`,
+			data:         "a=1,,b=2",
+			want:         "",
+		},
+		{
+			name:         "split_join_different_item_separators",
+			substitution: `${field|split_join("before", "=", ",")|split_join("after", "-", ";")}`,
+			data:         "a-b;c-d=x",
+			want:         "b;d",
+		},
+		{
+			name:         "split_join_intervening_filter",
+			substitution: `${field|split_join("before", "=", ",")|cut("first", 3)|split_join("after", "-", ",")}`,
+			data:         "a-b=1,c-d=2",
+			want:         "b",
+		},
+		{
+			name:         "split_join_overlapping_item_separator",
+			substitution: `${field|split_join("before", "=", ";;")|split_join("before", "-", ";;")}`,
+			data:         "a-1;=x;;b-2=y",
+			want:         "a;;;b",
+		},
+		{
 			name:         "ok_single_replace_filter_count",
 			substitution: `${field|replace("old","",2)}`,
 			data:         `old old old old old`,
@@ -927,4 +1054,23 @@ func TestFilterApply(t *testing.T) {
 			assert.Equal(t, tt.want, string(data))
 		})
 	}
+}
+
+func TestSplitJoinListAllocations(t *testing.T) {
+	ops, err := ParseSubstitution(`${field|split_join("before", "=", ",")|split_join("before_last", "-", ",")}`, nil, lg)
+	require.NoError(t, err)
+	require.Len(t, ops[0].Filters, 2)
+
+	src := []byte(strings.Repeat("x-y-123=555,", 99) + "orders--7=1")
+	buf := make([]byte, len(src))
+	var result []byte
+	allocs := testing.AllocsPerRun(100, func() {
+		copy(buf, src)
+		result = buf
+		for _, filter := range ops[0].Filters {
+			result = filter.Apply(result, result)
+		}
+	})
+	assert.Equal(t, strings.Repeat("x-y,", 99)+"orders-", string(result))
+	assert.Zero(t, allocs)
 }
