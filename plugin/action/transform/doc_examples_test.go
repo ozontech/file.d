@@ -63,6 +63,8 @@ func TestDocExamplesCompile(t *testing.T) {
 		`a = b = 1`,
 		// operators
 		`.msg = "code is " + to_string(.code)`,
+		`.percent = 0.01 * to_int("30")
+		.percent = 0.01 * to_int("1oo", default: 20)`,
 		// control flow
 		`if .status >= 500 {
 		  .severity = "crit"

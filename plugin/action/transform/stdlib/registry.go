@@ -18,6 +18,7 @@ func init() {
 	registry.mustRegister(upcase{})
 	registry.mustRegister(parseRegex{})
 	registry.mustRegister(toString{})
+	registry.mustRegister(toInt{})
 	registry.mustRegister(after{})
 	registry.mustRegister(before{})
 	registry.mustRegister(between{})
