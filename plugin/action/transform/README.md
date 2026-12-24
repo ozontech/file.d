@@ -48,6 +48,12 @@ See the language reference and the list of built-in functions below.
 
 <br>
 
+**`discard_on_abort`** *`bool`* *`default=false`* 
+
+Discard event when the program is aborted.
+
+<br>
+
 
 ## Language
 A program is a list of expressions executed top to bottom for every event.
@@ -163,6 +169,10 @@ if .level == "DEBUG" {
 ```
 
 `abort` only stops the transform program — the event itself continues down the pipeline.
+
+If `discard_on_abort` config param is set to `true`, the event will be discarded when the program is aborted.
+
+The total number of aborted programs is available in the metric `file_d_pipeline_{pipeline}_transform_aborts_count_total`.
 
 ## Functions
 Functions are called with positional and named arguments. Positional arguments
