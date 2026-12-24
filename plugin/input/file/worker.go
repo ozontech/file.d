@@ -2,6 +2,7 @@ package file
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math"
 	"mime"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/zstd"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/pipeline/metadata"
 	k8s_meta "github.com/ozontech/file.d/plugin/input/k8s/meta"
@@ -63,6 +66,8 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 		sourceName := job.filename
 		skipLine := job.shouldSkip.Load()
 		lastOffset := job.curOffset
+		compressedOffset := job.compressedOffset
+		memberBytesRead := job.memberBytesRead
 
 		// copying is required due to sending to the `controller.In` to avoid a race
 		// see [TestParallelOffsetsGetSet]
@@ -77,7 +82,6 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			logger.Panicf("job is done, why worker should work?")
 		}
 
-		isEOFReached := false
 		readTotal := int64(0)
 		scanned := int64(0)
 
@@ -98,33 +102,68 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			}
 		}
 
-		var reader io.Reader
-		if job.mimeType == "application/x-lz4" {
-			if isNotFileBeingWritten(file.Name()) {
-				// lz4 does not support appending, so we check that no one is writing to the file
+		var reader io.Reader = file
+		var stream *gzipStream
+		if job.mimeType == mimeTypeGzip && jobProvider.config.CompressedReadMode_ == compressedReadModeStream {
+			stat, err := file.Stat()
+			if err != nil {
+				logger.Fatalf("file %d:%s stat error: %s", sourceID, sourceName, err)
+			}
+
+			stream = &gzipStream{
+				file:             file,
+				compressedOffset: compressedOffset,
+				size:             stat.Size(),
+				memberBytesRead:  memberBytesRead,
+			}
+			reader = stream
+		} else if job.isCompressed {
+			if isFileBeingWritten(file.Name()) {
 				logger.Error("cannot process incomplete file. write in progress", zap.String("filename", file.Name()))
-				break
+				jobProvider.doneJob(job)
+				continue
 			}
-			lz4Reader := lz4.NewReader(file)
-			if len(offsets) > 0 {
-				// skip processed lines cause we cannot use fseek on a compressed file
-				minOffset := int64(math.MaxInt64)
-				for _, offset := range offsets {
-					if offset.Offset < minOffset {
-						minOffset = offset.Offset
-					}
-				}
-				for lastOffset+int64(readBufferSize) < minOffset {
-					n, err := lz4Reader.Read(readBuf)
-					if err == io.EOF {
-						break // End of file reached
-					}
-					lastOffset += int64(n)
+
+			// start reading the compressed file from the beginning.
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				logger.Fatalf("file %d:%s seek error: %s", sourceID, sourceName, err.Error())
+			}
+			// drop the previous partial line since in will be read again
+			job.tail = job.tail[:0]
+			lastOffset = 0
+
+			var err error
+			switch job.mimeType {
+			case mimeTypeLz4:
+				reader = lz4.NewReader(file)
+			case mimeTypeGzip:
+				reader, err = gzip.NewReader(file)
+			case mimeTypeZstd:
+				reader, err = zstd.NewReader(file)
+			}
+
+			if err != nil {
+				logger.Warnf("skipping compressed file %s: %s", file.Name(), err)
+				jobProvider.doneJob(job)
+				continue
+			}
+		}
+
+		if job.isCompressed && len(offsets) > 0 {
+			// skip processed lines cause we cannot use fseek on a compressed file
+			minOffset := int64(math.MaxInt64)
+			for _, offset := range offsets {
+				if offset.Offset < minOffset {
+					minOffset = offset.Offset
 				}
 			}
-			reader = lz4Reader
-		} else {
-			reader = file
+			for lastOffset+int64(readBufferSize) < minOffset {
+				n, err := reader.Read(readBuf)
+				lastOffset += int64(n)
+				if err != nil {
+					break
+				}
+			}
 		}
 
 		// append the data of the old work, this happens when the event was not completely written to the file
@@ -135,13 +174,15 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 			n, err := reader.Read(readBuf)
 			controller.IncReadOps()
 			if err != nil {
-				if (!job.isCompressed && err == io.EOF) || n == 0 {
-					// cause lz4reader can return EOF and n > 0
-					isEOFReached = true
+				if stream != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+					logger.Warnf("can't read gzip member %s at byte %d: %s", sourceName, stream.compressedOffset, err)
 					break
 				}
-				if !(job.isCompressed && (err == io.EOF || err == io.ErrUnexpectedEOF)) {
-					// except EOF-errors on compressed file
+				if (!job.isCompressed && errors.Is(err, io.EOF)) || n == 0 {
+					// cause lz4reader can return EOF and n > 0
+					break
+				}
+				if !(job.isCompressed && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))) {
 					logger.Fatalf("file %d:%s read error, %s read=%d", sourceID, sourceName, err.Error(), n)
 				}
 			}
@@ -202,34 +243,41 @@ func (w *worker) work(controller inputer, jobProvider *jobProvider, readBufferSi
 
 		// tail of read is in accumBuf, save it
 		job.tail = append(job.tail[:0], accumBuf...)
-		job.curOffset += readTotal
+		job.mu.Lock()
+		job.curOffset = lastOffset + readTotal
+		if stream != nil {
+			job.compressedOffset = stream.compressedOffset
+			job.memberBytesRead = stream.memberBytesRead
+		}
+		job.mu.Unlock()
 
-		// check if file was truncated.
-		if isEOFReached {
-			err := w.processEOF(file, job, jobProvider, lastOffset+readTotal)
-			if err != nil {
-				logger.Fatalf("file %d:%s stat error: %s", sourceID, sourceName, err.Error())
-			}
-		} else {
-			// put job in the end of queue.
-			jobProvider.continueJob(job)
+		err := w.processEOF(file, job, jobProvider, lastOffset+readTotal, stream)
+		if err != nil {
+			logger.Fatalf("file %d:%s stat error: %s", sourceID, sourceName, err.Error())
 		}
 	}
 }
 
+const (
+	mimeTypeGzip = "application/gzip"
+	mimeTypeZstd = "application/zstd"
+	mimeTypeLz4  = "application/x-lz4"
+)
+
 var customMimeTypes = map[string]string{
-	".lz4": "application/x-lz4",
+	".gz":  mimeTypeGzip,
+	".zst": mimeTypeZstd,
+	".lz4": mimeTypeLz4,
 }
 
 func getMimeType(filename string) string {
 	ext := strings.ToLower(filepath.Ext(filename))
 
-	if mimeType := mime.TypeByExtension(ext); mimeType != "" {
+	if mimeType, exists := customMimeTypes[ext]; exists {
 		return mimeType
 	}
 
-	// Try custom mapping
-	if mimeType, exists := customMimeTypes[ext]; exists {
+	if mimeType := mime.TypeByExtension(ext); mimeType != "" {
 		return mimeType
 	}
 
@@ -237,47 +285,52 @@ func getMimeType(filename string) string {
 	return "application/octet-stream"
 }
 
-func isNotFileBeingWritten(filePath string) bool {
+func isFileBeingWritten(filePath string) bool {
 	// Run the lsof command to check open file descriptors
-	cmd := exec.Command("lsof", filePath)
+	cmd := exec.Command("lsof", "-F", "a", "--", filePath)
 	output, err := cmd.Output()
 	if err != nil {
-		return false // Error running lsof
+		return false
 	}
 
-	// Check the output for write access
 	for line := range strings.SplitSeq(string(output), "\n") {
-		// Check if the line contains 'w' indicating write access
-		if strings.Contains(line, "w") {
-			return true // File is being written to
+		// aw = opened for writing, au = opened for reading and writing
+		if line == "aw" || line == "au" {
+			return true
 		}
 	}
 
-	return false // File is not being written to
+	return false
 }
 
-func (w *worker) processEOF(file *os.File, job *Job, jobProvider *jobProvider, totalOffset int64) error {
-	stat, err := file.Stat()
-	if err != nil {
-		return err
-	}
+func (w *worker) processEOF(file *os.File, job *Job, jobProvider *jobProvider, totalOffset int64, stream *gzipStream) error {
+	if stream != nil {
+		job.eofReadInfo.setSize(stream.size)
+	} else {
+		stat, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		job.eofReadInfo.setSize(stat.Size())
 
-	if !job.isCompressed {
-		// files truncated from time to time, after logs from file was processed.
-		// Position > stat.Size() means that data was truncated and
-		// caret pointer must be moved to start of file.
-		if totalOffset > stat.Size() {
-			jobProvider.truncateJob(job)
+		if !job.isCompressed {
+			// files truncated from time to time, after logs from file was processed.
+			// Position > stat.Size() means that data was truncated and
+			// caret pointer must be moved to start of file.
+			if totalOffset > stat.Size() {
+				jobProvider.truncateJob(job)
+			}
 		}
 	}
-	// Mark job as done till new lines has appeared.
-	jobProvider.doneJob(job)
 
 	if job.eofReadInfo.getUnixNanoTimestamp() == 0 || job.eofReadInfo.getOffset() != totalOffset {
 		// store info about event of end of file
 		job.eofReadInfo.setUnixNanoTimestamp(xtime.GetInaccurateUnixNano())
 		job.eofReadInfo.setOffset(totalOffset)
 	}
+
+	// Mark job as done till new lines has appeared.
+	jobProvider.doneJob(job)
 
 	return nil
 }

@@ -93,3 +93,12 @@ func newPipeline(t *testing.T, configOutput *Config) *pipeline.Pipeline {
 	)
 	return p
 }
+
+func newTestPlugin(t *testing.T, config *Config) *Plugin {
+	t.Helper()
+	return &Plugin{
+		logger:    zap.NewNop().Sugar(),
+		config:    config,
+		openFiles: make(map[string]*activeFile),
+	}
+}

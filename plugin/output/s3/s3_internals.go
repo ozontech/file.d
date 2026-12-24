@@ -130,6 +130,12 @@ func (p *Plugin) startPlugins(params *pipeline.OutputPluginParams, outPlugCount 
 
 	p.logger.Info("outPlugins ready")
 	p.outPlugins = file.NewFilePlugins(outPlugins)
+
+	// dynamicDirs needs defaultClient set.
+	dynamicDirs := p.getDynamicDirsArtifacts(targetDirs)
+	p.uploadExistingFiles(targetDirs, dynamicDirs, fileNames)
+	p.logger.Info("old files uploaded")
+
 	p.createPlugsFromDynamicBucketArtifacts(targetDirs)
 
 	starterMap := make(pipeline.PluginsStarterMap, outPlugCount)

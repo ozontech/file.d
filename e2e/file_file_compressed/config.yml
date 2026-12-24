@@ -1,0 +1,26 @@
+pipelines:
+  file_file_compressed:
+    input:
+      type: file
+      maintenance_interval: 100ms
+    output:
+      type: file
+      time_layout: "2006-01-02 15:04:05"
+      target_file: "%y/%m/%d/${host}/file-d.log"
+      compression: gzip
+      retention_interval: 10s
+      batch_flush_timeout: 100ms
+  file_file_compressed_reader:
+    input:
+      type: file
+      paths:
+        include: [SOME_PATTERN]
+      offsets_file: SOME_FILE
+      offsets_op: reset
+      compressed_read_mode: stream
+      maintenance_interval: 100ms
+      move_to_dir: SOME_ARCHIVE_DIR
+      move_filename_pattern: "file-d_*.log.gz"
+    output:
+      type: file
+      batch_flush_timeout: 100ms
