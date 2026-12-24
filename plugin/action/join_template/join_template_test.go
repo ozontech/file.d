@@ -51,6 +51,20 @@ func TestSimpleJoin(t *testing.T) {
 			iterations: 100,
 			expEvents:  (18 + 3 + 3*3) * 100,
 		},
+		{
+			name:       "should_ok_for_sqlalchemy_exception",
+			template:   "py_exception",
+			content:    sample.SqlAlchemyException,
+			iterations: 100,
+			expEvents:  2 * 100,
+		},
+		{
+			name:       "should_ok_for_exception_group",
+			template:   "py_exception",
+			content:    sample.ExceptionGroup,
+			iterations: 100,
+			expEvents:  2 * 100,
+		},
 	}
 
 	for _, tt := range cases {

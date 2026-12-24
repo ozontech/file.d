@@ -56,13 +56,13 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
-	// > The name of the template. Available templates: `go_panic`, `cs_exception`, `go_data_race`.
+	// > The name of the template. Available templates: `go_panic`, `cs_exception`, `go_data_race`, `py_exception`.
 	// > Deprecated; use `templates` instead.
 	Template string `json:"template"` // *
 
 	// > @3@4@5@6
 	// >
-	// > Names of templates. Available templates: `go_panic`, `cs_exception`, `go_data_race`.
+	// > Names of templates. Available templates: `go_panic`, `cs_exception`, `go_data_race`, `py_exception`.
 	Templates []string `json:"templates"` // *
 }
 

@@ -8,6 +8,7 @@ const (
 	nameGoPanic     = "go_panic"
 	nameCSException = "cs_exception"
 	nameGoDataRace  = "go_data_race"
+	namePyException = "py_exception"
 )
 
 type Template struct {
@@ -34,6 +35,14 @@ var templates = map[string]Template{
 		StartCheck:    goDataRaceStartCheck,
 		ContinueCheck: goDataRaceFinishCheck,
 		Negate:        true,
+	},
+
+	// start: ^Traceback \(most recent call last\): or the Python 3.11 ExceptionGroup header
+	//   ^\s*\+ Exception Group Traceback \(most recent call last\):
+	// continue: (^\s)|(^(?!\d)[A-Za-z_][\w.]*:\s)|(^\[SQL: )|(^\(Background on this error at: )
+	namePyException: {
+		StartCheck:    pyExceptionStartCheck,
+		ContinueCheck: pyExceptionContinueCheck,
 	},
 }
 
