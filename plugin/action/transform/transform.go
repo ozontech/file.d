@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/ozontech/file.d/fd"
+	"github.com/ozontech/file.d/metric"
 	"github.com/ozontech/file.d/pipeline"
 	"github.com/ozontech/file.d/plugin/action/transform/compiler"
 	"github.com/ozontech/file.d/plugin/action/transform/core"
@@ -71,6 +72,8 @@ type Plugin struct {
 	program          Program
 	logger           *zap.Logger
 	pluginController pipeline.ActionPluginController
+
+	abortsCount *metric.Counter
 }
 
 // ! config-params
@@ -81,6 +84,11 @@ type Config struct {
 	// > The transformation program executed for every event.
 	// > See the language reference and the list of built-in functions below.
 	Source string `json:"source"` // *
+
+	// > @3@4@5@6
+	// >
+	// > Discard event when the program is aborted.
+	DiscardOnAbort bool `json:"discard_on_abort" default:"false"` // *
 }
 
 func init() {
@@ -98,6 +106,11 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 	p.config = config.(*Config)
 	p.logger = params.Logger.Desugar()
 	p.pluginController = params.Controller
+
+	p.abortsCount = params.MetricCtl.RegisterCounter(
+		"transform_aborts_count_total",
+		"total count of aborted programs",
+	)
 
 	cacheKey := fmt.Sprintf("%s_%d", params.PipelineName, params.Index)
 
@@ -139,6 +152,11 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 		if err != nil {
 			if errors.Is(err, core.AbortError) {
 				p.logger.Debug("transform program aborted")
+				p.abortsCount.Inc()
+
+				if p.config.DiscardOnAbort {
+					return pipeline.ActionDiscard
+				}
 				return pipeline.ActionPass
 			}
 			p.logger.Error("transform runtime error", zap.String("position", expr.Pos().String()), zap.Error(err))
