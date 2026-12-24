@@ -491,8 +491,6 @@ func TestReadContinue(t *testing.T) {
 	}, stopAfter)
 
 	// restart
-	offsetFiles = make(map[string]string)
-
 	run(&test.Case{
 		Prepare: func() {
 		},
@@ -1011,7 +1009,6 @@ func TestRotationRenameWhileNotWorking(t *testing.T) {
 	}, 2)
 
 	// restart
-	offsetFiles = make(map[string]string)
 	newFile := rotateFile(file)
 
 	run(&test.Case{

@@ -3,6 +3,7 @@ package file
 import (
 	"net/http"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -219,7 +220,10 @@ type Config struct {
 	DirPattern string `json:"dir_pattern" default:"*"` // *
 }
 
-var offsetFiles = make(map[string]string)
+var (
+	offsetFiles   = make(map[string]string)
+	offsetFilesMu sync.Mutex
+)
 
 func init() {
 	fd.DefaultPluginRegistry.RegisterInput(&pipeline.PluginStaticInfo{
@@ -245,15 +249,17 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.InputPluginPa
 	p.config.OffsetsFileTmp = p.config.OffsetsFile + ".atomic"
 
 	offsetFilePath := filepath.Clean(p.config.OffsetsFile)
+	offsetFilesMu.Lock()
 	if pipelineName, alreadyUsed := offsetFiles[offsetFilePath]; alreadyUsed {
+		offsetFilesMu.Unlock()
 		p.logger.Fatalf(
 			"offset file %s is already used in pipeline %s",
 			p.config.OffsetsFile,
 			pipelineName,
 		)
-	} else {
-		offsetFiles[offsetFilePath] = params.PipelineName
 	}
+	offsetFiles[offsetFilePath] = params.PipelineName
+	offsetFilesMu.Unlock()
 
 	for _, pattern := range p.config.Paths.Include {
 		_, err := doublestar.PathMatch(pattern, ".")
@@ -327,6 +333,13 @@ func (p *Plugin) Stop() {
 
 	p.logger.Infof("stopping job provider")
 	p.jobProvider.stop()
+
+	offsetFilePath := filepath.Clean(p.config.OffsetsFile)
+	offsetFilesMu.Lock()
+	if offsetFiles[offsetFilePath] == p.params.PipelineName {
+		delete(offsetFiles, offsetFilePath)
+	}
+	offsetFilesMu.Unlock()
 }
 
 // PassEvent decides pass or discard event.
