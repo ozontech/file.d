@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 func startTestServer(handler http.Handler) (*http.Server, string) {
@@ -44,7 +45,7 @@ func waitForServer(urlStr string) error {
 // makeTestPluginParams builds action plugin params with a fresh logger and metrics registry.
 func makeTestPluginParams(t *testing.T) *pipeline.ActionPluginParams {
 	t.Helper()
-	logger, _ := zap.NewDevelopment()
+	logger, _ := zap.NewDevelopment(zap.AddStacktrace(zapcore.FatalLevel))
 	registry := prometheus.NewRegistry()
 	metricCtl := metric.NewCtl("action_http_request", registry, 0, 0)
 	return &pipeline.ActionPluginParams{
