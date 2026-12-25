@@ -56,13 +56,13 @@ type Config struct {
 
 	// > @3@4@5@6
 	// >
-	// > The name of the template. Available templates: `go_panic`, `cs_exception`, `go_data_race`.
+	// > The name of the template. Available templates: `go_panic`, `cs_exception`, `go_data_race`, `py_exception`.
 	// > Deprecated; use `templates` instead.
 	Template string `json:"template"` // *
 
 	// > @3@4@5@6
 	// >
-	// > Names of templates. Available templates: `go_panic`, `cs_exception`, `go_data_race`.
+	// > Names of templates. Available templates: `go_panic`, `cs_exception`, `go_data_race`, `py_exception`.
 	Templates []string `json:"templates"` // *
 }
 
@@ -116,8 +116,9 @@ func (p *Plugin) Start(config pipeline.AnyConfig, params *pipeline.ActionPluginP
 		Field_:       p.config.Field_,
 		MaxEventSize: p.config.MaxEventSize,
 
-		FirstCheck: p.firstCheck,
-		NextCheck:  p.nextCheck,
+		FirstCheck:      p.firstCheck,
+		NextCheck:       p.nextCheck,
+		ContinueOnStart: p.continueOnStart,
 	}
 
 	p.jp = &join.Plugin{}
@@ -152,4 +153,33 @@ func (p *Plugin) nextCheck(value string) bool {
 	}
 
 	return result
+}
+
+func (p *Plugin) continueOnStart(buff []byte, _ string) bool {
+	if p.curTemplateIdx < 0 || p.curTemplateIdx >= len(p.templates) {
+		return false
+	}
+
+	curTemplate := p.templates[p.curTemplateIdx]
+	if curTemplate.IsChainHeader == nil {
+		return false
+	}
+
+	return curTemplate.IsChainHeader(lastJoinedLine(buff))
+}
+
+// lastJoinedLine returns the last non-empty line of the joined buffer. Joined
+// lines are newline-terminated, so trailing newlines are skipped first.
+func lastJoinedLine(buff []byte) string {
+	end := len(buff)
+	for end > 0 && buff[end-1] == '\n' {
+		end--
+	}
+
+	start := end
+	for start > 0 && buff[start-1] != '\n' {
+		start--
+	}
+
+	return string(buff[start:end])
 }

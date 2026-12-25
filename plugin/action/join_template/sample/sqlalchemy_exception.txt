@@ -1,0 +1,17 @@
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/sqlalchemy/engine/base.py", line 1969, in _exec_single_context
+    self.dialect.do_execute(
+  File "/usr/local/lib/python3.11/site-packages/sqlalchemy/engine/default.py", line 922, in do_execute
+    cursor.execute(statement, parameters)
+  File "/usr/src/app/main.py", line 42, in main
+    result = session.execute(select(User))
+sqlalchemy.exc.OperationalError: (psycopg2.OperationalError) connection to server at "db" (172.18.0.2), port 5432 failed: Connection refused
+[SQL: SELECT users.id AS users_id FROM users]
+(Background on this error at: https://sqlalche.me/e/20/e3q8)
+# ===next===
+Traceback (most recent call last):
+  File "app.py", line 7, in <module>
+    main()
+  File "app.py", line 4, in main
+    return 1 / 0
+ZeroDivisionError: division by zero

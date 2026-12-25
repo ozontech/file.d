@@ -1,0 +1,32 @@
+Traceback (most recent call last):
+  File "/usr/src/sentry/src/sentry/api/base.py", line 317, in handle_exception_with_details
+    response = self.handle_exception(exc)
+  File "/.venv/lib/python3.13/site-packages/rest_framework/views.py", line 475, in handle_exception
+    self.raise_uncaught_exception(exc)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "/usr/src/sentry/src/sentry/api/base.py", line 431, in dispatch
+    response = handler(request, *args, **kwargs)
+  File "/usr/src/sentry/src/sentry/api/endpoints/debug_files.py", line 253, in get
+    return self.download(request.GET.get("id"), project)
+           ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/src/sentry/src/sentry/models/files/abstractfile.py", line 262, in getfile
+    impl = self._get_chunked_blob(mode, prefetch)
+    ...<3 lines>...
+        delete=delete,
+    )
+  File "/usr/src/sentry/src/sentry/services/filestore/s3.py", line 166, in file
+    self._file.write(self.obj.get()["Body"].read())
+                     ~~~~~~~~~~~~^^
+botocore.errorfactory.NoSuchKey: An error occurred (NoSuchKey) when calling the GetObject operation: no such key
+# ===next===
+Traceback (most recent call last):
+  File "/usr/src/sentry/src/sentry/web/frontend/debug/debug_trigger_error.py", line 30, in get
+    raise ValueError("An example error")
+ValueError: An example error
+# ===next===
+Traceback (most recent call last):
+  File "app.py", line 7, in <module>
+    main()
+  File "app.py", line 4, in main
+    return 1 / 0
+ZeroDivisionError: division by zero
