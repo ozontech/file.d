@@ -34,14 +34,14 @@ Max size of the resulted event. If it is set and the event exceeds the limit, th
 
 **`template`** *`string`* 
 
-The name of the template. Available templates: `go_panic`, `cs_exception`, `go_data_race`.
+The name of the template. Available templates: `go_panic`, `cs_exception`, `go_data_race`, `java_exception`.
 Deprecated; use `templates` instead.
 
 <br>
 
 **`templates`** *`[]string`* 
 
-Names of templates. Available templates: `go_panic`, `cs_exception`, `go_data_race`.
+Names of templates. Available templates: `go_panic`, `cs_exception`, `go_data_race`, `java_exception`.
 
 <br>
 

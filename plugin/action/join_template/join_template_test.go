@@ -15,6 +15,8 @@ import (
 )
 
 func TestSimpleJoin(t *testing.T) {
+	javaContent := strings.ReplaceAll(sample.JavaException, `"`, `\"`)
+
 	cases := []struct {
 		name       string
 		template   string
@@ -50,6 +52,20 @@ func TestSimpleJoin(t *testing.T) {
 			content:    sample.Panics + sample.SharpException + sample.GoDataRace,
 			iterations: 100,
 			expEvents:  (18 + 3 + 3*3) * 100,
+		},
+		{
+			name:       "should_ok_for_java_exception",
+			template:   "java_exception",
+			content:    javaContent,
+			iterations: 100,
+			expEvents:  2 * 100,
+		},
+		{
+			name:       "should_ok_for_mixed",
+			templates:  []string{"go_panic", "cs_exception", "go_data_race", "java_exception"},
+			content:    sample.Panics + sample.SharpException + sample.GoDataRace + javaContent,
+			iterations: 100,
+			expEvents:  (18 + 3 + 3*3 + 2) * 100,
 		},
 	}
 
