@@ -1,0 +1,19 @@
+Exception in thread "main" java.io.IOException: Read failed
+  at com.example.Reader.read(Reader.java:15)
+  at com.example.App.main(App.java:10)
+  Suppressed: java.io.IOException: Close failed
+    at com.example.Reader.close(Reader.java:30)
+    at com.example.App.main(App.java:9)
+  Caused by: java.lang.IllegalStateException: Stream closed
+    at com.example.Reader.flush(Reader.java:35)
+    at com.example.Reader.close(Reader.java:28)
+    ... 1 more
+# ===next===
+java.lang.AssertionError
+    at com.example.App$Validator.check(App.java:20)
+    at com.example.App.run(App.java:15)
+    at java.base/java.lang.Thread.run(Thread.java:1583)
+Caused by: java.lang.IllegalArgumentException: Invalid value
+    at com.example.App$Validator.validate(App.java:35)
+    at com.example.App$Validator.check(App.java:18)
+    ... 2 common frames omitted

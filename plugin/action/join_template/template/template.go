@@ -5,9 +5,10 @@ import (
 )
 
 const (
-	nameGoPanic     = "go_panic"
-	nameCSException = "cs_exception"
-	nameGoDataRace  = "go_data_race"
+	nameGoPanic       = "go_panic"
+	nameCSException   = "cs_exception"
+	nameGoDataRace    = "go_data_race"
+	nameJavaException = "java_exception"
 )
 
 type Template struct {
@@ -34,6 +35,13 @@ var templates = map[string]Template{
 		StartCheck:    goDataRaceStartCheck,
 		ContinueCheck: goDataRaceFinishCheck,
 		Negate:        true,
+	},
+
+	// start regex: ^(?:Exception in thread "[^"]*" (?:[\w$]+\.)*[\w$]+|(?:[\w$]+\.)+[\w$]*(?:Exception|Error|Throwable))(?::[ \t]?.*)?\s*$
+	// continue regex: ^(?:[ \t]+at [\w$.<>/@]+\(.*\)|[ \t]+\.\.\. \d+ (?:more|common frames omitted)|[ \t]+Suppressed: .*|[ \t]*Caused by: .*)\s*$
+	nameJavaException: {
+		StartCheck:    javaStartCheck,
+		ContinueCheck: javaContinueCheck,
 	},
 }
 

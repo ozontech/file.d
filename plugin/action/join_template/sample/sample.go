@@ -13,3 +13,6 @@ var SharpException string
 
 //go:embed go_data_race.txt
 var GoDataRace string
+
+//go:embed java_exception.txt
+var JavaException string
