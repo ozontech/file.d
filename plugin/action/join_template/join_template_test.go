@@ -65,6 +65,13 @@ func TestSimpleJoin(t *testing.T) {
 			iterations: 100,
 			expEvents:  2 * 100,
 		},
+		{
+			name:       "should_ok_for_chained_exception",
+			template:   "py_exception",
+			content:    sample.ChainedException,
+			iterations: 100,
+			expEvents:  1 * 100,
+		},
 	}
 
 	for _, tt := range cases {
@@ -227,4 +234,67 @@ func TestJoinAfterNilNode(t *testing.T) {
 			assert.Equal(t, tt.expEvents, outEvents.Load(), "wrong out events count")
 		})
 	}
+}
+
+func TestChainedExceptionWithBlankLines(t *testing.T) {
+	const iterations = 100
+
+	content := strings.ReplaceAll(sample.ChainedException, "# ===next===\n", "")
+	lines := make([]string, 0)
+	for line := range strings.SplitSeq(content, "\n") {
+		if line == "" {
+			// An empty log line reaches the join plugin as an empty field value.
+			lines = append(lines, `{"log":""}`)
+			continue
+		}
+		lines = append(lines, fmt.Sprintf(`{"log":"%s\n"}`, line))
+	}
+
+	config := test.NewConfig(&Config{
+		Field:    "log",
+		Template: "py_exception",
+	}, nil)
+
+	p, input, output := test.NewPipelineMock(
+		test.NewActionPluginStaticInfo(
+			factory,
+			config,
+			pipeline.MatchModeAnd,
+			nil,
+			false,
+		),
+		"short_event_timeout",
+	)
+
+	input.SetInFn(func() {})
+
+	outEvents := atomic.Int32{}
+	lastID := atomic.Uint64{}
+	output.SetOutFn(func(e *pipeline.Event) {
+		outEvents.Add(1)
+		id := lastID.Swap(e.SeqID)
+		require.False(t, id != 0 && id >= e.SeqID)
+	})
+
+	for i := 0; i < iterations; i++ {
+		for m, line := range lines {
+			input.In(0, "test.log", test.NewOffset(int64(i*10000+m)), []byte(line))
+		}
+	}
+
+	var (
+		i     = 0
+		iters = 100
+	)
+	for ; i < iters; i++ {
+		if outEvents.Load() >= iterations {
+			break
+		}
+		time.Sleep(time.Millisecond * 100)
+	}
+
+	p.Stop()
+
+	require.True(t, iters > i, "test timed out")
+	assert.Equal(t, int32(iterations), outEvents.Load(), "wrong out events count")
 }

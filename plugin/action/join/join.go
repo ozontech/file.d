@@ -109,6 +109,11 @@ type Config struct {
 	// Used for compatibility with join_template plugin
 	FirstCheck func(string) bool
 	NextCheck  func(string) bool
+
+	// Used for compatibility with join_template plugin: when the plugin is
+	// already joining and a line matches Start, this callback decides whether
+	// the line should continue the current join instead of starting a new one.
+	ContinueOnStart func(buff []byte, value string) bool
 }
 
 func init() {
@@ -178,6 +183,13 @@ func (p *Plugin) Do(event *pipeline.Event) pipeline.ActionResult {
 	}
 
 	if firstOK {
+		if p.isJoining && p.config.ContinueOnStart != nil && p.config.ContinueOnStart(p.buff, value) {
+			if p.maxEventSize == 0 || len(p.buff) < p.maxEventSize {
+				p.buff = append(p.buff, value...)
+			}
+			return pipeline.ActionCollapse
+		}
+
 		if p.isJoining {
 			p.flush()
 		}

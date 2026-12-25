@@ -1,0 +1,24 @@
+Traceback (most recent call last):
+  File "app.py", line 12, in <module>
+    main()
+  File "app.py", line 8, in main
+    worker()
+  File "app.py", line 4, in worker
+    return 1 / 0
+ZeroDivisionError: division by zero
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "app.py", line 16, in <module>
+    main()
+  File "app.py", line 9, in main
+    raise ValueError("wrapped") from err
+ValueError: wrapped
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "app.py", line 19, in <module>
+    raise TypeError("final") from err
+TypeError: final

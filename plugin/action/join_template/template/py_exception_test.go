@@ -160,3 +160,51 @@ func TestContainsSQLAlchemyHint(t *testing.T) {
 		require.Equal(t, test.res, containsSQLAlchemyHint(test.s), i)
 	}
 }
+
+func TestContainsPyExceptionChainingHeader(t *testing.T) {
+	positive := []string{
+		"During handling of the above exception, another exception occurred:",
+		"The above exception was the direct cause of the following exception:",
+		"  During handling of the above exception, another exception occurred:",
+		"\tThe above exception was the direct cause of the following exception:",
+	}
+
+	negative := []string{
+		"",
+		"Traceback (most recent call last):",
+		"During handling of the above exception, another exception occurred",        // no colon
+		"The above exception was the direct cause of the following exception",       // no colon
+		"During handling of the above exception, another exception occurred: extra", // trailing content
+		"ZeroDivisionError: division by zero",
+	}
+
+	for i, test := range getCases(positive, negative) {
+		require.Equal(t, test.res, containsPyExceptionChainingHeader(test.s), i)
+	}
+}
+
+func TestPyExceptionContinue(t *testing.T) {
+	positive := []string{
+		"  File \"/path/to/file.py\", line 1, in f",
+		"    raise ValueError(\"boom\")",
+		"ZeroDivisionError: division by zero",
+		"botocore.errorfactory.NoSuchKey: An error occurred (NoSuchKey) when calling the GetObject operation: no such key",
+		"[SQL: SELECT 1]",
+		"(Background on this error at: https://sqlalche.me/e/20/e3q8)",
+		"During handling of the above exception, another exception occurred:",
+		"The above exception was the direct cause of the following exception:",
+		"",   // empty line
+		"  ", // whitespace-only line
+		"\n", // newline-only line
+	}
+
+	negative := []string{
+		"Traceback (most recent call last):",
+		"06:30:51 [ERROR] django.request: Internal Server Error: /path/",
+		"Traceback (most recent call last)", // no colon
+	}
+
+	for i, test := range getCases(positive, negative) {
+		require.Equal(t, test.res, pyExceptionContinueCheck(test.s), i)
+	}
+}

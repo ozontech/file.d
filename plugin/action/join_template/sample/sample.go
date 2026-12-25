@@ -22,3 +22,6 @@ var SqlAlchemyException string
 
 //go:embed exception_group.txt
 var ExceptionGroup string
+
+//go:embed chained_exception.txt
+var ChainedException string

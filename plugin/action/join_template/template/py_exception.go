@@ -13,6 +13,12 @@ const (
 	// e.g. "  + Exception Group Traceback (most recent call last):".
 	pyExceptionGroupTracebackHeader = "+ Exception Group Traceback (most recent call last):"
 
+	// Python exception chaining headers, e.g.:
+	// - During handling of the above exception, another exception occurred:
+	// - The above exception was the direct cause of the following exception:
+	pyChainingDuringHeader = "During handling of the above exception, another exception occurred:"
+	pyChainingCauseHeader  = "The above exception was the direct cause of the following exception:"
+
 	// SQLAlchemy appends these lines to the exception message, e.g.:
 	// - [SQL: SELECT ...]
 	// - (Background on this error at: https://sqlalche.me/e/20/...)
@@ -34,12 +40,15 @@ func pyExceptionStartCheck(s string) bool {
 // replaces regexps:
 // - (^\s)
 // - (^(?!\d)[A-Za-z_][\w.]*:\s)
+// - (^\s*$)
 // and keeps SQLAlchemy trailing lines ([SQL: ..., (Background on this error at: ...))
-// inside the joined event.
+// and Python exception chaining headers inside the joined event.
 func pyExceptionContinueCheck(s string) bool {
 	return containsLeadingWhitespace(s) ||
+		containsOnlySpaces(s) ||
 		containsPyExceptionTrailingHeader(s) ||
-		containsSQLAlchemyHint(s)
+		containsSQLAlchemyHint(s) ||
+		containsPyExceptionChainingHeader(s)
 }
 
 // containsExceptionGroupTracebackHeader detects the first line of a Python 3.11
@@ -68,6 +77,27 @@ func containsSQLAlchemyHint(s string) bool {
 
 	return strings.HasPrefix(s, sqlAlchemySQLHint) ||
 		strings.HasPrefix(s, sqlAlchemyBackgroundHint)
+}
+
+// containsPyExceptionChainingHeader detects Python exception chaining headers,
+// allowing optional leading and trailing whitespace, e.g.:
+// - During handling of the above exception, another exception occurred:
+// - The above exception was the direct cause of the following exception:
+func containsPyExceptionChainingHeader(s string) bool {
+	i := firstNonSpaceIndex(s)
+	if i == -1 {
+		return false
+	}
+
+	s = s[i:]
+
+	end := len(s)
+	for end > 0 && ascii.IsSpace(s[end-1]) {
+		end--
+	}
+	s = s[:end]
+
+	return s == pyChainingDuringHeader || s == pyChainingCauseHeader
 }
 
 // replaces regexp ^\s
