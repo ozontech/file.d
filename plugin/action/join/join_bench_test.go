@@ -20,9 +20,9 @@ var benchBuffSink []byte
 // event goes.
 type benchController struct{}
 
-func (benchController) Propagate(*pipeline.Event)                          {}
-func (benchController) Spawn(*pipeline.Event, []*insaneJSON.Node)          {}
-func (benchController) IncMaxEventSizeExceeded(...string)                  {}
+func (benchController) Propagate(*pipeline.Event)                 {}
+func (benchController) Spawn(*pipeline.Event, []*insaneJSON.Node) {}
+func (benchController) IncMaxEventSizeExceeded(...string)         {}
 
 // pyExceptionLines returns every non-empty line of the embedded py_exception
 // sample without the "# ===next===" separators.
@@ -147,7 +147,7 @@ func BenchmarkAppendStart(b *testing.B) {
 // "cold_cap_0" starts from a nil buffer each iteration and counts all
 // allocations of the whole append sequence (seed line + continuations).
 // "warm_cap_2048" keeps the buffer warm (Start()-like capacity) and resets
-// only its length, showing the steady-state allocation behaviour.
+// only its length, showing the steady-state allocation behavior.
 func BenchmarkAppendContinue(b *testing.B) {
 	lines := pyExceptionLines()
 	start := []byte(lines[0])
