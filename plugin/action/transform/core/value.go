@@ -91,7 +91,7 @@ func (ArrayValue) AsBool() bool      { return true }
 func (ObjectValue) AsBool() bool     { return true }
 func (RegexValue) AsBool() bool      { return true }
 func (TimestampValue) AsBool() bool  { return true }
-func (v JSONNodeValue) AsBool() bool { return v.N.AsBool() }
+func (v JSONNodeValue) AsBool() bool { return v.Kind() != KindNull && !v.N.IsFalse() }
 
 func (NullValue) Equal(other Value) bool { return other.Kind() == KindNull }
 
