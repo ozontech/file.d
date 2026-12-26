@@ -26,6 +26,55 @@ func TestLanguage(t *testing.T) {
 		events         []eventCase
 	}{
 		{
+			// only null and false are falsy, also for event fields
+			name: "field truthiness",
+			source: `
+			.cond = "no"
+			if .v { .cond = "yes" }
+			.not  = !.v
+			.or   = .v || "default"
+			.and  = .v && "both"
+		`,
+			events: []eventCase{
+				{
+					in:     `{"v":"hello"}`,
+					fields: map[string]string{"cond": "yes", "not": "false", "or": "hello", "and": "both"},
+				},
+				{
+					in:     `{"v":""}`,
+					fields: map[string]string{"cond": "yes", "not": "false", "or": "", "and": "both"},
+				},
+				{
+					in:     `{"v":0}`,
+					fields: map[string]string{"cond": "yes", "not": "false", "or": "0", "and": "both"},
+				},
+				{
+					in:     `{"v":[]}`,
+					fields: map[string]string{"cond": "yes", "not": "false", "and": "both"},
+				},
+				{
+					in:     `{"v":{"a":1}}`,
+					fields: map[string]string{"cond": "yes", "not": "false", "or.a": "1", "and": "both"},
+				},
+				{
+					in:     `{"v":true}`,
+					fields: map[string]string{"cond": "yes", "not": "false", "or": "true", "and": "both"},
+				},
+				{
+					in:     `{"v":false}`,
+					fields: map[string]string{"cond": "no", "not": "true", "or": "default", "and": "false"},
+				},
+				{
+					in:     `{"v":null}`,
+					fields: map[string]string{"cond": "no", "not": "true", "or": "default", "and": "null"},
+				},
+				{
+					in:     `{"x":1}`,
+					fields: map[string]string{"cond": "no", "not": "true", "or": "default", "and": "null"},
+				},
+			},
+		},
+		{
 			name:   "assign",
 			source: `.res = "hello"`,
 			events: []eventCase{
