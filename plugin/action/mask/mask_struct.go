@@ -1,7 +1,9 @@
 package mask
 
 import (
+	"cmp"
 	"regexp"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/ozontech/file.d/cfg"
@@ -147,7 +149,8 @@ func compileMask(m *Mask, logger *zap.Logger) {
 			logger.Fatal("error on compiling regexp", zap.String("re", m.Re))
 		}
 		m.Re_ = re
-		m.Groups = cfg.VerifyGroupNumbers(m.Groups, re.NumSubexp(), logger)
+		// clone groups since maskValue sorts them and the config is shared
+		m.Groups = slices.Clone(cfg.VerifyGroupNumbers(m.Groups, re.NumSubexp(), logger))
 	}
 	for i, matchRule := range m.MatchRules {
 		if len(matchRule.Rules) == 0 {
@@ -206,12 +209,21 @@ func (m *Mask) maskValue(value, buf []byte) ([]byte, bool) {
 	buf = buf[:0]
 
 	prevFinish := 0
-	curStart, curFinish := 0, 0
 	for _, index := range indexes {
+		// Go through the groups in the order they appear in the value.
+		// An outer group goes before the groups nested in it.
+		slices.SortFunc(m.Groups, func(a, b int) int {
+			return cmp.Or(
+				cmp.Compare(index[a*2], index[b*2]),
+				cmp.Compare(index[b*2+1], index[a*2+1]),
+			)
+		})
+
 		for _, grp := range m.Groups {
-			curStart = index[grp*2]
-			curFinish = index[grp*2+1]
-			if curStart < 0 || curFinish < 0 { // invalid idx check
+			curStart := index[grp*2]
+			curFinish := index[grp*2+1]
+			// the group did not match or is already masked by an outer group
+			if curStart < prevFinish {
 				continue
 			}
 
@@ -227,5 +239,5 @@ func (m *Mask) maskValue(value, buf []byte) ([]byte, bool) {
 		}
 	}
 
-	return append(buf, value[curFinish:]...), true
+	return append(buf, value[prevFinish:]...), true
 }
