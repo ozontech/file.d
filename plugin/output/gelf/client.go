@@ -32,6 +32,10 @@ func (g *client) send(data []byte) (int, error) {
 	return g.conn.Write(data)
 }
 
+// close does nothing on a nil client: there is no connection after a failed send
 func (g *client) close() error {
+	if g == nil {
+		return nil
+	}
 	return g.conn.Close()
 }
